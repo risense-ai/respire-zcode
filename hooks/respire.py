@@ -11,7 +11,7 @@
 #      其他宿主用的 "deny" 在 ZCode 会过不了 schema。
 #   3. stdin 全量带事件字段（prompt / stop_hook_active / hook_event_name / session_id）。
 # 铁律: fail-open —— 任何异常 → 空 stdout、exit 0（协议里即「无决策、放行」），绝不拦会话。
-#       已识别的写入在无法安全分类时返回明确 deny；Stop 不查询 Runtime。
+#       已识别的写入在无法安全分类时返回明确 deny；Stop 仅验证 Runtime 健康状态，不可用时静默放行。
 from __future__ import annotations
 
 import json
@@ -371,7 +371,7 @@ def turn_stored(session: str) -> bool:
     仅当 store_req_ts 与当前 gen 完全一致才免催——旧请求凭证在新 prompt 后 gen
     已换（mark_prompt unlink-first 物理删除状态文件），绝不误免催；标记缺失/
     POISON/状态缺失一律 False。免催失败方向安全：登记失败 → 照常催存（宁催勿漏）。
-    信号来自本层 PreToolUse 的自有观察，Stop 仍完全不查询引擎。"""
+    信号来自本层 PreToolUse 的自有观察，Stop 仅探测健康状态，不查询记忆。"""
     gen = _read_gen_marker(session)
     if gen is None or gen == POISON:
         return False
@@ -474,13 +474,11 @@ def on_stop(data: dict, cfg: dict, engine):
       - 每个真实请求至多 block 一次：每会话原子锁（O_EXCL）＋ 新 prompt 重新武装；
         无法落锁（状态不可写/并发落败）一律放行——绝不无锁 block
       - 本请求已有合规落库命令放行（PreToolUse 登记、gen 归属一致）→ 免催（0.1.16）；
-        信号来自本层自有观察，Stop 完全不查询引擎；任何登记/读取失败都照常催存
+        信号来自本层自有观察，Stop 不查询记忆；任何登记/读取失败都照常催存
       - 不再用全库最新写入时间做免催（无法归属会话；其他会话写入会误抑制）
-      - 本层不再在 Stop 里查询引擎：无查库故障强迫续跑路径"""
+      - 仅探测 Runtime 健康状态，不可用时静默放行，不消耗收尾锁"""
     if data.get("stop_hook_active") is True:
         log_event(cfg, "stop", "active_skip")
-        return ""
-    if not engine:
         return ""
     every = int(cfg.get("store_nudge_every", 1))
     if every <= 0:
@@ -507,13 +505,16 @@ def on_stop(data: dict, cfg: dict, engine):
     if turn_stored(session):
         log_event(cfg, "stop", "stored_skip")
         return ""
+    try:
+        engine.connect()
+    except Exception:
+        return ""
     # 一次收尾锁：O_EXCL 原子独占；无法落锁（含目录不可写）一律放行——绝不无锁 block
     if not latch_claim(session):
         log_event(cfg, "stop", "once_latch_skip")
         return ""
     # 复核整改：移除「全库最新写入时间晚于本轮 prompt 即免催」——引擎侧写入无法归属到
     # 本会话/本请求（其他会话并行写入会误抑制）。免催只认可归属凭证：本层成功写回执。
-    # 引擎查询路径保留 fail-open 语义于锁与凭证之后不再发起。
     log_event(cfg, "stop", "nudge")
     return {"decision": "block", "reason": STORE_NUDGE}
 
@@ -610,17 +611,23 @@ def _shell_memory_write(command) -> bool:
         else:
             segment.append(value)
     for words in segments:
-        routes = [word for word in words if re.search(r"/v1/memories(?:[/?#]|$)", word, re.I)]
-        if not routes:
-            continue
         method, has_body, get, head = None, False, False, False
-        i = 0
-        while i < len(words):
-            word = words[i]
+        start = i = 0
+        while i <= len(words):
+            word = words[i] if i < len(words) else "--next"
             lower = word.lower()
             short_method = re.fullmatch(r"-[sSkLfvi]*X(.*)", word)
             short_body = re.fullmatch(r"-[sSkLfvi]*[dFT](.*)", word)
-            if lower in ("--request", "-method") or (short_method and not short_method[1]):
+            if word == "--next" or re.fullmatch(r"-[sSkLfvi:]*:[sSkLfvi:]*", word):
+                routes = [value for value in words[start:i] if re.search(r"/v1/memories(?:[/?#]|$)", value, re.I)]
+                method = method or ("HEAD" if head else "GET" if get or not has_body else "POST")
+                if routes and method not in ("GET", "HEAD", "OPTIONS"):
+                    if method != "POST" or not all(re.search(
+                            r"/v1/memories/(?:recall|candidates)(?:[?#]|$)", route, re.I) for route in routes):
+                        return True
+                method, has_body, get, head = None, False, False, False
+                start = i + 1
+            elif lower in ("--request", "-method") or (short_method and not short_method[1]):
                 i += 1
                 method = words[i].upper() if i < len(words) else "UNKNOWN"
             elif lower.startswith(("--request=", "-method=")):
@@ -640,13 +647,6 @@ def _shell_memory_write(command) -> bool:
                   or re.fullmatch(r"-[sSkLfvi]*[HowuAe]", word)):
                 i += 1
             i += 1
-        method = method or ("HEAD" if head else "GET" if get or not has_body else "POST")
-        if method in ("GET", "HEAD", "OPTIONS"):
-            continue
-        if method == "POST" and all(re.search(
-                r"/v1/memories/(?:recall|candidates)(?:[?#]|$)", route, re.I) for route in routes):
-            continue
-        return True
     return False
 
 

@@ -43,7 +43,7 @@ Never display the token or put it in prompts, logs or memory. An unavailable Run
 | Explicit storage prefixes | `记：`, `存：`, `记录：`, `记住：`, `remember:` and `store:` return pending with no write; the text is a fact to review, not work to execute |
 | `/nomem` or `#nomem` | Skips automatic recall for this turn and still re-arms the request's Stop latch |
 | PreToolUse | Guards Bash, Shell, PowerShell and all six known MCP memory write tools |
-| Stop | One bounded storage review per real request, guarded by a session-local exclusive latch; no Runtime query |
+| Stop | One bounded storage review per real request, guarded by a session-local exclusive latch; probes health only and silently allows stopping when Runtime is unavailable |
 
 Before a write, the model reads `/v1/prompt` and `/v1/agent-config`, recalls same-topic candidates and reads their full bodies. It prefers update > merge > attach > new. New important records require a real parent whose body has been read; unresolved placement stays pending. Mode refusals never authorize changing modes or switching tools.
 

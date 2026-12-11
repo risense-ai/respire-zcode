@@ -15,6 +15,14 @@ class TestRespirePs1(RuntimeHookCases, unittest.TestCase):
         if not cls.runner:
             raise unittest.SkipTest('PowerShell is unavailable')
 
+    def setUp(self):
+        super().setUp()
+        if os.name == 'nt':
+            # Keep Windows' profile/module caches; Runtime and plugin paths stay fixture-owned.
+            self.env.update({k: v for k, v in os.environ.items() if k.upper() in {
+                'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'PROGRAMDATA',
+                'PROGRAMFILES', 'PROGRAMFILES(X86)', 'PROGRAMW6432', 'PSMODULEPATH'}})
+
     def test_default_port_without_accessing_a_real_runtime(self):
         self.endpoint.unlink()
         command = ("$tokens=$null; $parseErrors=$null; $ast=[System.Management.Automation.Language.Parser]::ParseFile('"

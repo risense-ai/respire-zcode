@@ -593,14 +593,28 @@ function Test-ShellMemoryWrite($command) {
         } else { $segment.Add($token.Value) }
     }
     foreach ($words in $segments) {
-        $routes = @($words | Where-Object { $_ -imatch '/v1/memories(?:[/?#]|$)' })
-        if ($routes.Count -eq 0) { continue }
         $method = $null; $hasBody = $false; $get = $false; $head = $false
-        for ($i=0; $i -lt $words.Count; $i++) {
-            $word = $words[$i]
+        $start = 0
+        for ($i=0; $i -le $words.Count; $i++) {
+            $word = '--next'
+            if ($i -lt $words.Count) { $word = $words[$i] }
             $shortMethod = [regex]::Match($word, '^-[sSkLfvi]*X(.*)$')
             $shortBody = [regex]::Match($word, '^-[sSkLfvi]*[dFT](.*)$')
-            if ($word -iin @('--request','-Method') -or ($shortMethod.Success -and -not $shortMethod.Groups[1].Value)) {
+            if ($word -ceq '--next' -or $word -cmatch '^-[sSkLfvi:]*:[sSkLfvi:]*$') {
+                $routes = @($words | Select-Object -Skip $start -First ($i - $start) | Where-Object { $_ -imatch '/v1/memories(?:[/?#]|$)' })
+                if (-not $method) {
+                    if ($head) { $method = 'HEAD' }
+                    elseif ($get -or -not $hasBody) { $method = 'GET' }
+                    else { $method = 'POST' }
+                }
+                if ($routes.Count -gt 0 -and $method -notin @('GET','HEAD','OPTIONS')) {
+                    $onlyReads = $true
+                    foreach ($route in $routes) { if ($route -inotmatch '/v1/memories/(?:recall|candidates)(?:[?#]|$)') { $onlyReads = $false } }
+                    if ($method -ne 'POST' -or -not $onlyReads) { return $true }
+                }
+                $method = $null; $hasBody = $false; $get = $false; $head = $false
+                $start = $i + 1
+            } elseif ($word -iin @('--request','-Method') -or ($shortMethod.Success -and -not $shortMethod.Groups[1].Value)) {
                 $i++
                 $method = 'UNKNOWN'
                 if ($i -lt $words.Count) { $method = $words[$i].ToUpperInvariant() }
@@ -615,16 +629,6 @@ function Test-ShellMemoryWrite($command) {
                 if (($shortBody.Success -and -not $shortBody.Groups[1].Value) -or (-not $shortBody.Success -and -not $word.Contains('='))) { $i++ }
             } elseif ($word -iin @('--header','--output','--user','--write-out','--user-agent','--referer','--url') -or $word -cmatch '^-[sSkLfvi]*[HowuAe]$') { $i++ }
         }
-        if (-not $method) {
-            if ($head) { $method = 'HEAD' }
-            elseif ($get -or -not $hasBody) { $method = 'GET' }
-            else { $method = 'POST' }
-        }
-        if ($method -in @('GET','HEAD','OPTIONS')) { continue }
-        $onlyReads = $true
-        foreach ($route in $routes) { if ($route -inotmatch '/v1/memories/(?:recall|candidates)(?:[?#]|$)') { $onlyReads = $false } }
-        if ($method -eq 'POST' -and $onlyReads) { continue }
-        return $true
     }
     return $false
 }
@@ -659,7 +663,6 @@ function Invoke-OnStop([hashtable]$data, [hashtable]$cfg, [hashtable]$engine) {
         Write-HookLog $cfg 'stop' 'active_skip'
         return ''
     }
-    if (-not $engine) { return '' }
     $every = [int]$cfg['store_nudge_every']
     if ($every -le 0) { return '' }
     try {
@@ -685,6 +688,7 @@ function Invoke-OnStop([hashtable]$data, [hashtable]$cfg, [hashtable]$engine) {
         Write-HookLog $cfg 'stop' 'stored_skip'
         return ''
     }
+    try { Connect-Runtime $engine } catch { return '' }
     if (-not (Test-LatchClaim $session)) {
         Write-HookLog $cfg 'stop' 'once_latch_skip'
         return ''

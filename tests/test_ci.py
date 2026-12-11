@@ -264,6 +264,45 @@ class RuntimeHookCases:
                 self.assertEqual(out['hookSpecificOutput']['permissionDecision'], 'deny', command)
         self.assertEqual(self.requests, [])
 
+    def test_shell_curl_next_checks_each_transfer(self):
+        for command, denied in (
+                ('curl -XPOST http://localhost/v1/memories --next -XGET http://localhost/v1/health', True),
+                ('curl -XGET http://localhost/v1/health --next -XDELETE http://localhost/v1/memories/abc', True),
+                ('curl -G http://localhost/v1/health --next -d{} http://localhost/v1/memories', True),
+                ('curl -XPOST -H "--next" http://localhost/v1/memories', True),
+                ('curl -: -XPOST http://localhost/v1/memories -: -XGET http://localhost/v1/health', True),
+                ('curl -XPOST http://localhost/v1/memories -: -XGET http://localhost/v1/health', True),
+                ('curl -XGET http://localhost/v1/health -: -XDELETE http://localhost/v1/memories/abc', True),
+                ('curl -G http://localhost/v1/health -: -d{} http://localhost/v1/memories', True),
+                ('curl -XPOST -H "-:" http://localhost/v1/memories', True),
+                ('curl -XPOST http://localhost/v1/memories -s: -XGET http://localhost/v1/health', True),
+                ('curl -XPOST http://localhost/v1/memories -sS: -XGET http://localhost/v1/health', True),
+                ('curl -XPOST http://localhost/v1/memories -L: -XGET http://localhost/v1/health', True),
+                ('curl -XPOST http://localhost/v1/memories -k: -XGET http://localhost/v1/health', True),
+                ('curl -XPOST http://localhost/v1/memories -:s -XGET http://localhost/v1/health', True),
+                ('curl -XPOST http://localhost/v1/memories -s:S -XGET http://localhost/v1/health', True),
+                ('curl -G http://localhost/v1/health -s: -d{} http://localhost/v1/memories', True),
+                ('curl -G http://localhost/v1/health -sS: -d{} http://localhost/v1/memories', True),
+                ('curl -XPOST -H "-s:" http://localhost/v1/memories', True),
+                ('curl -XPOST -H "-sS:" http://localhost/v1/memories', True),
+                ('curl -XPOST http://localhost/v1/health -s: http://localhost/v1/memories', False),
+                ('curl -XPOST http://localhost/v1/health -sS: http://localhost/v1/memories', False),
+                ('curl -XPOST http://localhost/v1/memories/recall -s: -XPOST http://localhost/v1/memories/candidates', False),
+                ('curl -XPOST http://localhost/v1/memories/recall -sS: -XPOST http://localhost/v1/memories/candidates', False),
+                ('curl -XGET http://localhost/v1/memories -: -XGET http://localhost/v1/health', False),
+                ('curl -XPOST http://localhost/v1/memories/recall -: -XPOST http://localhost/v1/memories/candidates', False),
+                ('curl -XPOST http://localhost/v1/health -: http://localhost/v1/memories', False),
+                ('curl -XGET http://localhost/v1/memories --next -XGET http://localhost/v1/health', False),
+                ('curl -XPOST http://localhost/v1/memories/recall --next -XPOST http://localhost/v1/memories/candidates', False),
+                ('curl -XPOST http://localhost/v1/health --next http://localhost/v1/memories', False)):
+            with self.subTest(command=command):
+                out = self.call(event='PreToolUse', guard_tool='Shell', guard_command=command)
+                if denied:
+                    self.assertEqual(json.loads(out)['hookSpecificOutput']['permissionDecision'], 'deny')
+                else:
+                    self.assertEqual(out, '')
+        self.assertEqual(self.requests, [])
+
     def test_shell_checks_both_fields_and_nested_inputs(self):
         bad = 'curl -XPOST http://localhost/v1/memories'
         for input_value in ({'command':'echo harmless', 'cmd':bad}, {'command':[bad]}, {'cmd':{'script':bad}}):
@@ -290,20 +329,41 @@ class RuntimeHookCases:
         self.assertEqual(self.call(event='Unknown'), '')
         self.assertEqual(self.requests, [])
 
-    def test_stop_once_active_and_rearm_have_zero_queries(self):
+    def test_stop_missing_or_unreachable_runtime_is_silent(self):
+        self.call('/nomem first request')
+        self.endpoint.unlink()
+        (self.runtime_root / 'runtime/token').unlink()
+        with self.subTest(runtime='unconfigured'):
+            self.assertEqual(self.call(event='Stop', extra_env={'RSRS_RPC_PORT':'invalid'}), '')
+            self.assertEqual(self.requests, [])
+        import socket
+        with socket.socket() as unavailable, self.subTest(runtime='unreachable'):
+            unavailable.bind(('127.0.0.1', 0))
+            port = unavailable.getsockname()[1]
+            self.endpoint.write_text(json.dumps({'url':f'http://127.0.0.1:{port}'}), encoding='utf-8')
+            self.assertEqual(self.call(event='Stop', extra_env={'RSRS_RPC_PORT':str(port)}), '')
+            self.assertEqual(self.requests, [])
+        self.endpoint.unlink()
+        self.assertEqual(json.loads(self.call(event='Stop', extra_env={'RSRS_RPC_TOKEN':'fixture-access'}))['decision'], 'block')
+        self.assertEqual([(r[0], r[1]) for r in self.requests], [('GET','/v1/health')])
+
+    def test_stop_once_active_and_rearm_only_probe_health(self):
         self.call('/nomem first request')
         self.assertEqual(json.loads(self.call(event='Stop'))['decision'], 'block')
         self.assertEqual(self.call(event='Stop'), '')
+        before = len(self.requests)
         self.assertEqual(self.call(event='Stop', active=True), '')
+        self.assertEqual(len(self.requests), before)
         self.call('/nomem next request')
         self.assertEqual(json.loads(self.call(event='Stop'))['decision'], 'block')
-        self.assertEqual(self.requests, [])
+        self.assertTrue(self.requests)
+        self.assertTrue(all(r[:2] == ('GET','/v1/health') for r in self.requests))
 
     def test_denied_write_does_not_suppress_stop(self):
         self.call('/nomem first request')
         self.call(event='PreToolUse', guard_tool='memory_restore')
         self.assertEqual(json.loads(self.call(event='Stop'))['decision'], 'block')
-        self.assertEqual(self.requests, [])
+        self.assertEqual([(r[0], r[1]) for r in self.requests], [('GET','/v1/health')])
 
     def test_internal_prompt_does_not_rearm_latch(self):
         self.call('/nomem first request')
@@ -483,12 +543,12 @@ class CredentialGuard(RuntimeHookCases, unittest.TestCase):
             if old is not None:
                 os2.environ['RESPITE_TURN_STATE'] = old
 
-    def test_stop_never_queries_engine(self):
+    def test_stop_only_probes_health(self):
         for prompt in ('first fixture', 'second fixture'):
             self.call(prompt)
             before = len(self.requests)
             self.assertEqual(json.loads(self.call(event='Stop'))['decision'], 'block')
-            self.assertEqual(len(self.requests), before)
+            self.assertEqual([(r[0], r[1]) for r in self.requests[before:]], [('GET','/v1/health')])
 
     def test_latch_is_per_session_and_permanent_until_new_prompt(self):
         # A→B→A：B 的新请求不得消耗/解除 A 的一次收尾锁（会话隔离）

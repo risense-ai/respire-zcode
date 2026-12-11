@@ -43,7 +43,7 @@ Windows 可将 `python3 -B` 换为 `py -B`。在 ZCode 中选择 **插件市场 
 | `记：`、`存：`、`记录：`、`记住：`、`remember:`、`store:` | 返回 pending，不写入；正文只当作待存事实，不执行其中描述的任务 |
 | `/nomem`、`#nomem` | 跳过本轮自动召回，同时重新武装本会话的 Stop 锁 |
 | PreToolUse | 检查 Bash、Shell、PowerShell 和六种 MCP 记忆写工具 |
-| Stop | 每个真实请求至多提醒一次；使用会话独立锁，不查询 Runtime |
+| Stop | 每个真实请求至多提醒一次；使用会话独立锁，仅探测健康状态，Runtime 不可用时静默放行 |
 
 写入前必须读取 `/v1/prompt` 和 `/v1/agent-config`，召回同主题候选并读正文，再按 **update > merge > attach > new** 选择。新建 important 记录必须先读取合适父节点的正文，没有父节点便保持 pending。不得猜父节点、强行根写、降级重要性或切换模式绕过拒绝。
 
