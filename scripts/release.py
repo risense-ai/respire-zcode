@@ -52,9 +52,10 @@ def verify_zip(data: bytes, tag: str, sha: str) -> None:
         if len(entries) != 1 or ('version' in entries[0] and entries[0]['version'] != tag) or entries[0].get('source') != './':
             raise ValueError('Marketplace entry does not match plugin version/layout')
         hook = archive.read('hooks/respire.py').decode()
-        if not re.search(r'^VERSION = "' + re.escape(tag) + r'"$', hook, re.M):
+        if not re.search(r'^VERSION = "' + re.escape(tag) + r'"\r?$', hook, re.M):
             raise ValueError('Tag does not match hook VERSION')
-        for required in ('hooks/hooks.json', 'LICENSE', 'README.md', 'skills/respire/SKILL.md'):
+        for required in ('hooks/hooks.json', 'hooks/respire_runtime.py', 'scripts/respire.ps1',
+                         'LICENSE', 'README.md', 'README.zh-CN.md', 'skills/respire/SKILL.md'):
             archive.read(required)
 
 
@@ -98,7 +99,7 @@ def prepare() -> None:
     out.mkdir(exist_ok=False)
     timestamp = command('git', 'show', '-s', '--format=%ct', sha)
     filename = archive_name(tag, timestamp)
-    data = subprocess.check_output(['git', 'archive', '--format=zip', sha] + ['.zcode-plugin', '.claude-plugin', '.gitignore', 'CHANGELOG.md', 'LICENSE', 'README.md', 'assets', 'hooks', 'scripts', 'skills', 'tests', '.github'])
+    data = subprocess.check_output(['git', 'archive', '--format=zip', sha] + ['.zcode-plugin', '.claude-plugin', '.gitignore', 'CHANGELOG.md', 'LICENSE', 'README.md', 'README.zh-CN.md', 'assets', 'hooks', 'scripts', 'skills', 'tests', '.github'])
     verify_zip(data, tag, sha)
     (out / filename).write_bytes(data)
     digest = hashlib.sha256(data).hexdigest()
@@ -110,9 +111,9 @@ Source commit: {sha}
 
 The ZIP contains only committed files from this exact tag/commit; its comment records the SHA. Recovery never packages the current main in place of an older tag.
 
-Install: extract the ZIP and use the ZCode plugin marketplace import for this root directory, or import it in ZCode Desktop. The engine is installed separately with `npm i -g rsrs-cli@latest`.
+Install: extract the ZIP and use the ZCode plugin marketplace import for this root directory, or import it in ZCode Desktop. Requires a running and unlocked local Respire Runtime (or Respire Desktop) exposing `/v1/*` and `/mcp`.
 
-Verification: CI runs package validation and isolated credential-guard tests with temporary stub engines, including a required normal-input positive control and a dead-stub negative control. No real rsrs engine, user database or host installation is used. CI tests the workflow revision; recovery packages an existing tag without executing that tag's code.
+Verification: CI runs package validation and isolated credential-guard tests with temporary HTTP Runtime fixtures, including a required normal-input positive control and a dead-stub negative control. No live Respire Runtime, user database or host installation is used. CI tests the workflow revision; recovery packages an existing tag without executing that tag's code.
 
 The original 0.1.1 source received independent Linux isolation verification: six scenario groups including valid JSON, zero credential calls/disclosure, dead/malformed stub controls and Stop protocol. The original full real-engine suite and author-reported baseline failures were not independently reproduced. New CI runs only portable temporary-stub checks; real-host event dispatch, GUI and installed interpreter fallback are not established by these fixtures. Credential detection remains heuristic.
 

@@ -39,7 +39,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "^(?:Bash|(?:mcp__.+__)?memory_(?:remember|update))$",
+        "matcher": "^(?:Bash|Shell|PowerShell|(?:mcp__.+__)?memory_(?:remember|update|attach|extract|forget|restore))$",
         "hooks": [
           {
             "type": "command",

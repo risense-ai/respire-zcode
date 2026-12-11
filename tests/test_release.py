@@ -14,16 +14,18 @@ spec.loader.exec_module(release)
 SHA = '8d1b01512d542be500fee7c8109b059d27b0442a'
 
 
-def package(version='0.1.1', comment=SHA, extra=None):
+def package(version='0.1.1', comment=SHA, extra=None, omit=(), hook_newline='\n'):
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, 'w') as archive:
         archive.comment = comment.encode()
         archive.writestr('.claude-plugin/marketplace.json', json.dumps({
             'plugins':[{'name':'respire','version':version,'source':'./'}]}))
         archive.writestr('.zcode-plugin/plugin.json', json.dumps({'name':'respire','version':version}))
-        archive.writestr('hooks/respire.py', 'VERSION = "' + version + '"\n')
-        for name in ('hooks/hooks.json', 'README.md', 'LICENSE', 'skills/respire/SKILL.md'):
-            archive.writestr(name, '{}')
+        archive.writestr('hooks/respire.py', 'VERSION = "' + version + '"' + hook_newline)
+        for name in ('hooks/hooks.json', 'hooks/respire_runtime.py', 'scripts/respire.ps1',
+                     'README.md', 'README.zh-CN.md', 'LICENSE', 'skills/respire/SKILL.md'):
+            if name not in omit:
+                archive.writestr(name, '{}')
         if extra:
             # ZipInfo's constructor normalizes backslashes on Windows. Set the
             # raw archive name afterwards so this remains a genuinely unsafe
@@ -39,7 +41,14 @@ class ReleasePolicy(unittest.TestCase):
         self.assertEqual(release.archive_name('0.1.1', 0), 'respire-0.1.1-19700101.zip')
 
     def test_valid_exact_archive(self):
-        release.verify_zip(package(), '0.1.1', SHA)
+        for newline in ('\n', '\r\n'):
+            with self.subTest(newline=repr(newline)):
+                release.verify_zip(package(hook_newline=newline), '0.1.1', SHA)
+
+    def test_runtime_client_and_windows_hook_are_required(self):
+        for member in ('hooks/respire_runtime.py', 'scripts/respire.ps1'):
+            with self.subTest(member=member), self.assertRaises(KeyError):
+                release.verify_zip(package(omit=(member,)), '0.1.1', SHA)
 
     def test_wrong_version_or_commit_is_rejected(self):
         for data in (package('0.0.0'), package(comment='a' * 40)):

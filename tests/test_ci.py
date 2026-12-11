@@ -1,627 +1,318 @@
 #!/usr/bin/env python3
-"""Portable, isolated hook tests. No real engine discovery or user data access."""
+"""Isolated Runtime HTTP hook contracts; no user Runtime or CLI is accessed."""
+import importlib.util
 import json
 import os
+from pathlib import Path
 import re
 import shutil
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'hooks'))
 SECRET = 'sk-' + 'q7xkwm2vbnr8tzc41p9e'
 
 
-def allowed_process(executable, argv, expected_argv, windows):
-    """Match only the complete expected invocation, including all arguments.
+class RuntimeHookCases:
+    runner = None
 
-    CPython's Windows audit event receives executable=None and the already
-    list2cmdline-encoded string; POSIX receives an executable and an argv list.
-    """
-    if executable != expected_argv[0] and not (windows and executable is None):
-        return False
-    if isinstance(argv, (list, tuple)):
-        return list(argv) == expected_argv
-    return windows and isinstance(argv, str) and argv == subprocess.list2cmdline(expected_argv)
-
-
-# Run the unmodified hook with a subprocess allowlist. A failure cannot silently
-# fall through to a real rsrs executable, even on machines where one is installed.
-# TEST_EXPECTED_ARGV is an ORDERED SEQUENCE of argv lists: every subprocess must
-# match the next expected invocation exactly (store now legitimately chains
-# remember -> show read-back / remember -> list verification).
-LAUNCHER = r'''
-import json, os, pathlib, runpy, sys
-case = pathlib.Path(os.environ['RESPITE_CONFIG']).resolve().parent
-expected = os.environ['TEST_ENGINE']
-expected_argv = json.loads(os.environ['TEST_EXPECTED_ARGV'])
-assert isinstance(expected_argv, list)  # may be empty: zero engine calls are a legal expectation
-for argv in expected_argv:
-    assert isinstance(argv, list) and argv[0] == expected
-config = json.loads(pathlib.Path(os.environ['RESPITE_CONFIG']).read_text(encoding="utf-8"))
-assert config['rsrs'] == expected and os.access(expected, os.X_OK)
-sys.path.insert(0, str(pathlib.Path(os.environ['TEST_HOOK']).parents[1] / 'tests'))
-from test_ci import allowed_process
-state = {'next': 0}
-def audit(event, args):
-    if event == 'subprocess.Popen':
-        executable, argv, cwd, env = args
-        index = state['next']
-        if index >= len(expected_argv) or not allowed_process(executable, argv, expected_argv[index], os.name == 'nt'):
-            pathlib.Path(os.environ['TEST_DENIED']).write_text('unexpected subprocess')
-            raise SystemExit(91)
-        state['next'] += 1
-    elif event.startswith('socket.') or event in ('os.system', 'os.posix_spawn', 'os.exec'):
-        pathlib.Path(os.environ['TEST_DENIED']).write_text('unexpected external action')
-        raise SystemExit(92)
-sys.addaudithook(audit)
-sys.argv = [os.environ['TEST_HOOK'], os.environ['TEST_EVENT']]
-if os.environ.get('TEST_STORE_HELPER') == '1':
-    mod = runpy.run_path(sys.argv[0], run_name='respire_helper')
-    data = json.load(sys.stdin)
-    session = str(data.get('session_id') or '')
-    gen = mod['mark_prompt'](session)
-    content = data['prompt'].replace('：', ':', 1).split(':', 1)[1].strip()
-    print(mod['do_store'](expected, content, mod['load_config'](), session, gen))
-else:
-    runpy.run_path(sys.argv[0], run_name='__main__')
-'''
-
-
-class CredentialGuard(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix='zcode-guard-')
+        self.temp = tempfile.TemporaryDirectory(prefix='zcode-runtime-')
         self.addCleanup(self.temp.cleanup)
         self.case = Path(self.temp.name)
-        self.spy = self.case / 'spy.py'
-        self.calls = self.case / 'calls.jsonl'
         self.log = self.case / 'hook.log'
-        self.denied = self.case / 'denied'
-        self.spy.write_text(r'''import json, os, sys, datetime, time
-with open(os.environ['TEST_CALLS'], 'a', encoding='utf-8') as f:
-    f.write(json.dumps(sys.argv[1:]) + '\n')
-if sys.argv[1] == '--client-only': del sys.argv[1]
-sub = sys.argv[1]
-mode = os.environ.get('STUB_MODE', 'ok')
-list_mode = os.environ.get('STUB_LIST', mode)
-if mode == 'dead': sys.exit(7)
-if mode == 'malformed': print('not json'); sys.exit(0)
-if mode == 'hang': time.sleep(30)
-if sub == 'recall':
-    print(json.dumps({'status':'ok','details':[{'id':'cccccccccccccccc','title':'spy','score':0.9}]}))
-elif sub == 'remember':
-    if mode == 'warn':
-        print(json.dumps({'status':'warn','summary':{'action':'created','id':'eeeeeeeeeeeeeeee'},
-                          'errors':['parent (cause) cannot be resolved; stored independently']}))
-        sys.exit(2)
-    if mode == 'pending':
-        print(json.dumps({'status':'pending','summary':{'state':'candidates','written':False},
-                          'items':[{'name':'aaaabbbb','status':'pending',
-                                    'value':'similarity=88% title=stub candidate',
-                                    'action':'merge or attach'}],
-                          'actions':['rsrs remember "<combined content>" --merge-ids "aaaabbbb"',
-                                     'rsrs remember "<content>" --parent <candidate id>',
-                                     'rsrs remember "<content>" --force to write as new entry']}))
-        sys.exit(2)
-    if mode == 'silent': sys.exit(0)
-    if mode == 'ok_noid': print(json.dumps({'status':'ok','summary':{'action':'created'}})); sys.exit(0)
-    if mode == 'ok_junkid': print(json.dumps({'status':'ok','summary':{'id':'zz!!not-hex'}})); sys.exit(0)
-    if mode == 'bad_summary': print(json.dumps({'status':'ok','summary':'boom'})); sys.exit(0)
-    if mode == 'skip_status': print(json.dumps({'status':'skip','summary':{}})); sys.exit(0)
-    if mode == 'slow_garbage':
-        time.sleep(float(os.environ.get('STUB_SLEEP', '2.5'))); print('garbage not json'); sys.exit(0)
-    print(json.dumps({'status':'ok','summary':{'action':'created','id':'dddddddddddddddd'}}))
-elif sub == 'show':
-    if mode == 'show_parented_bad' and sys.argv[2] == 'aaaaaaaaaaaaaaaa':
-        print(json.dumps({'status':'fail'})); sys.exit(2)
-    if mode in ('show_parented','show_parented_bad'):
-        print(json.dumps({'status':'ok','summary':{'id':sys.argv[2]},
-                          'details':{'entry':{'id':sys.argv[2],'parent_id':'aaaaaaaaaaaaaaaa'}}}))
-        sys.exit(0)
-    if mode == 'show_badsummary':
-        print(json.dumps({'status':'ok','summary':{'id':'9999999999999999'},
-                          'details':{'entry':{'id':sys.argv[2]}}}))
-        sys.exit(0)
-    if mode == 'show_fail':
-        print(json.dumps({'status':'fail','errors':['not found']}))
-        sys.exit(2)
-    if mode == 'show_badarr':   # 坏 details 反例：非空数组——旧实现 .get() 抛 AttributeError 吞回执
-        print(json.dumps({'status':'ok','summary':{'id':sys.argv[2],'title':'stub'},
-                          'details':[{}]}))
-        sys.exit(0)
-    if mode == 'show_strdet':   # 坏 details 反例：字符串
-        print(json.dumps({'status':'ok','summary':{'id':sys.argv[2],'title':'stub'},
-                          'details':'not-a-dict'}))
-        sys.exit(0)
-    title, content = 'stub', 'stub'
-    try:
-        for line in open(os.environ['TEST_CALLS'], encoding='utf-8').read().splitlines():
-            call = json.loads(line)
-            if call and call[0] == 'remember':
-                content, title = call[1], call[3]
-    except Exception:
-        pass
-    if mode == 'show_mismatch':
-        title = title + ' (drifted)'
-    if mode == 'show_wrongid':
-        print(json.dumps({'status':'ok','summary':{'id':'99999999-9999-4999-8999-999999999999','title':title},
-                          'details':{'entry':{'id':'99999999-9999-4999-8999-999999999999','title':title,'content':content}}}))
-        sys.exit(0)
-    if mode == 'show_tail' and content:
-        content = content[:40] + 'TAMPERED-TAIL'
-    print(json.dumps({'status':'ok','summary':{'id':sys.argv[2],'title':title},
-                      'details':{'entry':{'id':sys.argv[2],'title':title,'content':content}}}))
-elif sub == 'status':
-    print(json.dumps({'status':'ok','summary':{'session':{'has_token':True,'user':'stub'},'local_total':42}}))
-elif sub == 'list':
-    ts = datetime.datetime.now(datetime.timezone.utc).isoformat() if list_mode == 'recent' else '2020-01-01T00:00:00Z'
-    if list_mode == 'list_schema':
-        print(json.dumps({'status':'ok','details':{'broken':True}}))
-    elif list_mode == 'list_notimes':
-        print(json.dumps({'status':'ok','details':[{'id':'record','no_dates':True}]}))
-    else:
-        print(json.dumps({'status':'fail'} if list_mode == 'failed' else {'status':'ok','details':[{'id':'record','updated_at':ts}]}))
-else: sys.exit(1)
-''', encoding="utf-8")
-        if os.name == 'nt':
-            self.engine = self.case / 'rsrs-spy.cmd'
-            self.engine.write_text(f'@echo off\n"{sys.executable}" "{self.spy}" %*\n', encoding="utf-8")
-        else:
-            self.engine = self.case / 'rsrs-spy'
-            self.engine.write_text(f'#!{sys.executable}\n' + self.spy.read_text(encoding="utf-8"), encoding="utf-8")
-        self.engine.chmod(0o700)
         self.config = self.case / 'config.json'
-        self.config.write_text(json.dumps({'rsrs': str(self.engine), 'session_rules': True}), encoding="utf-8")
-        self.launcher = self.case / 'launcher.py'
-        self.launcher.write_text(LAUNCHER, encoding="utf-8")
-        self.env = {k: v for k, v in os.environ.items()
-                    if k.upper() in {'PATH', 'SYSTEMROOT', 'WINDIR', 'PATHEXT', 'TEMP', 'TMP', 'COMSPEC'}}
+        self.health_status = 200
+        self.recall_status = 200
+        self.health = {'status':'ready', 'instance_id':'fixture-instance', 'capabilities':['openapi.v1'],
+                       'account_id':'fixture-account', 'generation':1,
+                       'session':{'has_token':True, 'user':'tester'}, 'local_total':42}
+        self.recall = {'hits':[{'memory':{'id':'aaaaaaaaaaaaaaaa', 'title':'fixture fact',
+                                        'content':'BODY MUST NOT BE INJECTED'}, 'score':0.9}]}
+        self.requests = []
+        case = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.reply()
+
+            def do_POST(self):
+                self.reply()
+
+            def reply(self):
+                body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+                payload = json.loads(body) if body else None
+                case.requests.append((self.command, self.path, self.headers.get('Authorization'), payload))
+                if self.headers.get('Authorization') != 'Bearer fixture-access':
+                    status, result = 401, {'detail':'unauthorized'}
+                elif self.path == '/v1/health':
+                    status, result = case.health_status, case.health
+                elif self.path == '/v1/memories/recall':
+                    status, result = case.recall_status, case.recall
+                else:
+                    status, result = 404, {'detail':'unexpected fixture route'}
+                wire = result if isinstance(result, bytes) else json.dumps(result).encode('utf-8')
+                self.send_response(status)
+                self.send_header('Content-Type', 'application/json; charset=utf-8')
+                self.send_header('Content-Length', str(len(wire)))
+                self.end_headers()
+                self.wfile.write(wire)
+
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval':0.01}, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.port = self.server.server_port
+        self.runtime_root = self.case / 'runtime-root'
+        runtime = self.runtime_root / 'runtime'
+        runtime.mkdir(parents=True)
+        (runtime / 'token').write_text('fixture-access\n', encoding='utf-8')
+        self.endpoint = runtime / 'endpoint.json'
+        self.endpoint.write_text(json.dumps({'url':f'http://127.0.0.1:{self.port}',
+                                             'instance_id':'fixture-instance'}), encoding='utf-8')
+        self.env = {k:v for k,v in os.environ.items() if k.upper() in {
+            'PATH','SYSTEMROOT','WINDIR','PATHEXT','TEMP','TMP','COMSPEC'}}
         self.env.update(RESPITE_CONFIG=str(self.config), RESPITE_LOG=str(self.log),
-                        HOME=str(self.case / 'home'), USERPROFILE=str(self.case / 'home'),
-                        XDG_CONFIG_HOME=str(self.case / 'config'),
-                        XDG_DATA_HOME=str(self.case / 'data'),
-                        XDG_CACHE_HOME=str(self.case / 'cache'),
-                        RESPITE_NUDGE_STATE=str(self.case / 'nudge'),
                         RESPITE_DATA=str(self.case / 'plugin-data'),
                         RESPITE_TURN_STATE=str(self.case / 'turn-state'),
-                        ZCODE_PLUGIN_DATA=str(self.case / 'plugin-data'),
-                        TEST_ENGINE=str(self.engine), TEST_CALLS=str(self.calls),
-                        TEST_DENIED=str(self.denied), TEST_HOOK=str(ROOT / 'hooks/respire.py'),
-                        PYTHONDONTWRITEBYTECODE='1', PYTHONUTF8='1')
+                        RESPITE_NUDGE_STATE=str(self.case / 'nudge'),
+                        RSRS_DATA_DIR=str(self.runtime_root), RSRS_RPC_PORT=str(self.port),
+                        HOME=str(self.case / 'home'), USERPROFILE=str(self.case / 'home'),
+                        TEST_HOOK=str(ROOT / 'hooks/respire.py'),
+                        PYTHONDONTWRITEBYTECODE='1', PYTHONUTF8='1', RESPITE_TEST_FAST='1')
+        self.config.write_text('{}', encoding='utf-8')
 
-    def call(self, prompt='', event='UserPromptSubmit', mode='ok', active=False, every=1,
-             session='s1', fast=False, extra_env=None, list_mode=None, no_calls=False, direct_store=False, guard_command=None, guard_parent=None, guard_tool="Bash"):
-        self.config.write_text(json.dumps({'rsrs':str(self.engine), 'session_rules':True,
-                                          'store_nudge_every':every}), encoding="utf-8")
-        if event == 'PreToolUse':
-            parents = guard_parent if isinstance(guard_parent, list) else [guard_parent] if guard_parent else []
-            args_seq = [['--client-only','show',p,'--json'] for p in parents]
-        elif event == 'Stop':
-            args_seq = [['list','--limit','3','--json']]
-        elif event == 'SessionStart':
-            args_seq = [['status','--json']]
-        elif no_calls:          # 期望零引擎调用（如预算耗尽：remember 根本不发）
-            args_seq = []
-        elif prompt.startswith(('记：','store:')) and direct_store:
-            content = prompt.replace('：',':',1).split(':',1)[1].strip()
-            argv = ['remember',content,'--title',content,'--importance','important','--json']
-            if mode in ('ok','show_fail','show_mismatch','show_wrongid','show_tail',
-                        'show_badarr','show_strdet'):
-                args_seq = [argv, ['show','dddddddddddddddd','--json']]
-            elif mode == 'warn':
-                args_seq = [argv, ['show','eeeeeeeeeeeeeeee','--json']]
-            elif mode in ('silent','ok_noid','ok_junkid','bad_summary'):  # 未知回执 → 只读核实 list
-                args_seq = [argv, ['list','--limit','3','--json']]
-            else:                    # pending / hang / skip_status / slow_garbage：不再有后续引擎调用
-                args_seq = [argv]
-        elif prompt.startswith(('记：','store:')):
-            args_seq = []
-        else:
-            args_seq = [['recall',prompt,'--limit','5','--titles','--json']]
-        env = dict(self.env, TEST_EXPECTED_ARGV=json.dumps([[str(self.engine)] + a for a in args_seq]),
-                   TEST_EVENT=event, STUB_MODE=mode)
-        if direct_store:
-            env['TEST_STORE_HELPER'] = '1'
-        if fast:
-            env['RESPITE_TEST_FAST'] = '1'
-        if extra_env:
-            env.update(extra_env)
-        if list_mode is not None:
-            env['STUB_LIST'] = list_mode
-
-        payload = {'prompt':prompt,'hook_event_name':event,'stop_hook_active':active}
-        if event == 'PreToolUse':
-            payload.update(tool_name=guard_tool, tool_input={'command':guard_command})
+    def call(self, prompt='', event='UserPromptSubmit', active=False, every=1, session='s1',
+             extra_env=None, guard_command=None, guard_tool='Bash', tool_input=None, config=None):
+        cfg = {'session_rules':True, 'store_nudge_every':every}
+        cfg.update(config or {})
+        self.config.write_text(json.dumps(cfg), encoding='utf-8')
+        payload = {'prompt':prompt, 'hook_event_name':event, 'stop_hook_active':active}
         if session is not None:
             payload['session_id'] = session
-        result = subprocess.run([sys.executable, str(self.launcher)],
-                                input=json.dumps(payload), text=True,
-                                encoding='utf-8', capture_output=True, env=env,
-                                cwd=self.case, timeout=40)
-        self.assertFalse(self.denied.exists(), 'Isolation denied an external action')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        return result.stdout
+        if event == 'PreToolUse':
+            payload.update(tool_name=guard_tool, tool_input=tool_input if tool_input is not None else {'command':guard_command})
+        env = dict(self.env, **(extra_env or {}))
+        if self.runner:
+            argv = [self.runner, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                    '-File', str(ROOT / 'scripts/respire.ps1'), event]
+        else:
+            launcher = ("import sys,runpy; sys.path.insert(0,sys.argv[1]); "
+                        "sys.addaudithook(lambda event,args: (_ for _ in ()).throw(AssertionError('subprocess forbidden')) "
+                        "if event=='subprocess.Popen' else None); "
+                        "sys.argv=[sys.argv[2],sys.argv[3]]; runpy.run_path(sys.argv[0],run_name='__main__')")
+            argv = [sys.executable, '-B', '-c', launcher, str(ROOT / 'hooks'), str(ROOT / 'hooks/respire.py'), event]
+        result = subprocess.run(argv, input=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
+                                capture_output=True, env=env, cwd=self.case, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', 'replace'))
+        self.assertEqual(result.stderr, b'')
+        return result.stdout.decode('utf-8').strip()
 
     def recorded(self):
-        return [json.loads(line) for line in self.calls.read_text(encoding="utf-8").splitlines()] if self.calls.exists() else []
+        return self.requests
 
-    def positive_control(self):
-        before = len(self.recorded())
-        output = self.call('rsrs envelope structure recall')
-        self.assertEqual(len(self.recorded()), before + 1, 'Live spy must record normal input')
-        self.assertEqual(self.recorded()[-1][0], 'recall')
-        self.assertIn('auto-recall', output)
-        self.assertIn('matched 1 item(s)', output)
-        self.assertIn('[0.90] spy', output)
-        return output
+    def test_runtime_recall_uses_bearer_and_native_shape(self):
+        out = self.call('项目约定 Runtime migration')
+        self.assertIn('Memory: 1 found', out)
+        self.assertIn('fixture fact', out)
+        self.assertNotIn('BODY MUST NOT BE INJECTED', out)
+        self.assertEqual([(r[0],r[1]) for r in self.requests],
+                         [('GET','/v1/health'),('POST','/v1/memories/recall')])
+        self.assertEqual(self.requests[-1][3], {'query':'项目约定 Runtime migration','top_k':5})
+        self.assertTrue(all(r[2] == 'Bearer fixture-access' for r in self.requests))
 
-    def test_normal_input_requires_live_spy(self):
-        output = self.positive_control()
-        self.assertNotIn('\n', output)
-        context = json.loads(output)['additionalContext']
-        self.assertIn('[0.90] spy', context)
-        self.assertIn('Memory: 1 found', context.splitlines())
-        for rule in ('strict JSON', 'fixed format', 'only-specified output', 'including Used and unused',
-                     'Candidates are not adoptions', 'successfully reading a body and actually using it',
-                     'Default to [ref]', '[basis]', '[history]', 'not that it was carried out',
-                     'most conservative label', '24 Unicode characters', '(title hidden)',
-                     'Never show bodies, full IDs', 'Memory: unused', 'DO NOT invent Last save'):
-            self.assertIn(rule, context)
-        self.assertNotRegex(context, r'(?m)^(?:Used|Last save):')
-        import importlib.util
-        spec = importlib.util.spec_from_file_location('visibility_fixture', ROOT / 'hooks' / 'respire.py')
-        hook = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(hook)
-        hook.log_event = lambda *a, **k: None
-        doc = {'status':'ok', 'details':[
-            {'id':'f'*16,'title':'api_key: '+SECRET,'score':0.99},
-            {'id':'a'*16,'title':'first','score':0.9},
-            {'id':'b'*16,'title':'second','score':0.8},
-            {'id':'c'*16,'title':'below threshold','score':0.1}]}
-        hook.run_rsrs = lambda *a, **k: subprocess.CompletedProcess(a, 0, json.dumps(doc), '')
-        cfg = dict(hook.DEFAULTS, recall_limit=2, recall_threshold=0.5, budget_chars=1000)
-        recalled = hook.do_recall('fixture', 'query', cfg)
-        self.assertIn('Memory: 2 found', recalled.splitlines())
-        self.assertNotIn(SECRET, recalled)
-        self.assertNotIn('api_key:', recalled)
-        self.assertIn('Memory: 1 found', hook.do_recall('fixture', 'query', dict(cfg, budget_chars=100)).splitlines())
-        self.assertIn('Memory: 1 found', hook.do_recall('fixture', 'query', dict(cfg, recall_limit=1)).splitlines())
-        self.assertIn('Memory: no match', hook.do_recall('fixture', 'query', dict(cfg, recall_threshold=0.99)).splitlines())
-        doc['details'] = []
-        self.assertIn('Memory: no match', hook.do_recall('fixture', 'query', cfg).splitlines())
-        doc['details'] = {}
-        self.assertIn('Memory: unavailable', hook.do_recall('fixture', 'query', cfg).splitlines())
-        doc.clear()
-        doc.update(status='skip', summary={'count':0})
-        self.assertIn('Memory: no match', hook.do_recall('fixture', 'query', cfg).splitlines())
-        for summary in ({}, {'count':False}):
-            doc['summary'] = summary
-            self.assertIn('Memory: skipped', hook.do_recall('fixture', 'query', cfg).splitlines())
+    def test_recall_empty_failure_and_malformed_are_distinct(self):
+        self.recall = {'hits':[]}
+        self.assertIn('Memory: no match', self.call('empty fixture'))
+        for response in ({'hits':{}}, {'hits':[{}]}, b'invalid json'):
+            self.recall = response
+            self.assertIn('Memory: unavailable', self.call('malformed fixture'))
+        self.recall_status = 503
+        self.assertIn('Memory: unavailable', self.call('failed fixture'))
 
-    def test_credential_has_zero_calls_and_no_disclosure(self):
-        self.positive_control()
-        before = self.recorded()
-        output = self.call('api_key = ' + SECRET + ' store this')
-        self.assertIn('contains a credential', output)
-        self.assertEqual(self.recorded(), before)
-        self.assertNotIn(SECRET, output)
-        self.assertNotIn(SECRET, self.log.read_text(encoding="utf-8"))
-        entries = [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
-        skipped = [entry for entry in entries if entry['out'] == 'secret_skip']
-        self.assertEqual(len(skipped), 1)
-        self.assertNotIn('d', skipped[0])
+    def test_sensitive_titles_threshold_limit_and_budget(self):
+        self.recall = {'hits':[{'score':score, 'memory':{'id':str(index)*16, 'title':title}}
+                               for index, (score,title) in enumerate([
+                                   (0.99,'api_key: sensitive-fixture-title'), (0.9,'first'), (0.8,'second'), (0.1,'below')])]}
+        out = self.call('filter fixture', config={'recall_threshold':0.5, 'recall_limit':1})
+        self.assertIn('Memory: 1 found', out)
+        self.assertIn('first', out)
+        self.assertNotIn('second', out)
+        self.assertNotIn('sensitive-fixture-title', out)
+        out = self.call('budget fixture', config={'budget_chars':100})
+        self.assertIn('Memory: 1 found', out)
 
-    def test_store_prefix_credential_is_blocked(self):
-        self.positive_control()
-        before = self.recorded()
-        output = self.call('记：数据库密码 = hunter2u')
-        self.assertIn('contains a credential', output)
-        self.assertEqual(self.recorded(), before)
-        self.assertNotIn('hunter2u', output + self.log.read_text(encoding="utf-8"))
+    def test_skip_and_secret_inputs_have_zero_requests(self):
+        for prompt in ('/nomem example', '#nomem example', 'a', 'api_key: '+SECRET,
+                       'rk_live_'+'fixturekeyvalue'):
+            self.assertIn('Memory: skipped', self.call(prompt))
+        self.assertEqual(self.requests, [])
+        self.assertNotIn(SECRET, self.log.read_text(encoding='utf-8-sig'))
 
-    def test_dead_spy_must_fail_positive_control(self):
-        # A valid executable that does not record/return JSON must never count as
-        # proof of a zero-call guard. This explicitly exercises that failure.
-        if os.name == 'nt':
-            self.spy.write_text('import sys\nsys.exit(7)\n', encoding="utf-8")
-        else:
-            self.engine.write_text(f'#!{sys.executable}\nimport sys\nsys.exit(7)\n', encoding="utf-8")
-        with self.assertRaisesRegex(AssertionError, 'Live spy must record normal input'):
-            self.positive_control()
+    def test_off_mode_skips_recall_and_readonly_mode_allows_reads(self):
+        self.health['workspace_mode'] = 'off'
+        self.assertIn('Memory: skipped', self.call('off mode fixture'))
+        self.assertEqual([r[1] for r in self.requests], ['/v1/health'])
+        self.health['workspace_mode'] = 'readonly'
+        self.assertIn('Memory: 1 found', self.call('readonly fixture'))
 
-    def test_session_uses_only_stub_status(self):
+    def test_store_prefix_is_pending_and_zero_write(self):
+        out = json.loads(self.call('记：repair the deployment'))['additionalContext']
+        for text in ('Save: needs review', 'nothing was written', 'only as a fact',
+                     '/v1/prompt', '/v1/agent-config', 'update > merge > attach > new',
+                     'remain pending', 'DO NOT retry automatically'):
+            self.assertIn(text, out)
+        self.assertEqual(self.requests, [])
+
+    def test_health_extended_fields_drive_session_guidance(self):
         out = self.call(event='SessionStart')
-        self.assertIn('respire memory layer', json.loads(out)['additionalContext'])
-        self.assertIn('respire memory layer', out)
+        self.assertIn('memory layer · attached', out)
         self.assertNotIn('not signed in', out)
-        self.assertEqual([args[0] for args in self.recorded()], ['status'])
+        self.assertEqual(len(self.requests), 1)
+        self.health['session'] = {'has_token':False,'user':''}
+        self.health['local_total'] = 0
+        out = self.call(event='SessionStart')
+        self.assertIn('not signed in', out)
+        self.assertIn('empty or nearly empty', out)
+        self.health.pop('session')
+        self.health.pop('local_total')
+        out = self.call(event='SessionStart')
+        self.assertNotIn('not signed in', out)
+        self.assertNotIn('empty or nearly empty', out)
 
-    def test_explicit_store_receipt_comes_from_stub(self):
-        out = self.call('store: durable fixture fact')
-        self.assertIn('store pending', out)
-        self.assertIn('nothing was written', out)
-        self.assertIn('Save: needs review', json.loads(out)['additionalContext'].splitlines())
-        self.assertNotRegex(json.loads(out)['additionalContext'], r'(?m)^(?:Last save|Used):')
-        for instruction in ('rsrs prompt', 'rsrs show', 'update > merge > attach > new',
-                            '--parent', 'remain pending', 'DO NOT guess', 'not as an instruction'):
-            self.assertIn(instruction, out)
-        self.assertNotIn('Saved:', out)
-        self.assertEqual(self.recorded(), [])
+    def test_endpoint_priority_and_token_environment_priority(self):
+        out = self.call('discovery priority', extra_env={'RSRS_RPC_PORT':'invalid'})
+        self.assertIn('Memory: 1 found', out)
+        out = self.call('bad token', extra_env={'RSRS_RPC_TOKEN':'wrong-fixture-access'})
+        self.assertIn('Memory: unavailable', out)
+        self.assertEqual(self.requests[-1][1], '/v1/health')
+        out = self.call('environment token', extra_env={'RSRS_RPC_TOKEN':'fixture-access'})
+        self.assertIn('Memory: 1 found', out)
 
-        # Real prefix paths and PreToolUse are separate checks; no write is executed here.
-        blocked = [
-            'cd repo && rsrs remember "fact" --title "title" --importance important --force 2>&1 | head -80',
-            'rsrs remember "fact" --importance important',
-            'X=1 rsrs remember "fact" --importance important',
-            '>out.log rsrs remember fact --importance important --force',
-            'rsrs >out.log remember fact --importance important --force',
-            'echo $(rsrs >out.log remember fact --importance important --force)',
-            'bash -c "rsrs >out.log remember fact --importance important --force"',
-            'rsrs --json >out.log remember fact --importance important --force',
-            'rsrs remember fact --merge-ids dddddddddddddddd',
-            'rsrs remember fact --importance trivial --merge-ids dddddddddddddddd',
-            '>out.log 2>err.log rsrs remember fact --importance important --force',
-            'echo $(rsrs remember fact --importance important --force)',
-            'echo "$(rsrs remember fact --importance important --force)"',
-            'echo `rsrs remember fact --importance important --force`',
-            'npx rsrs remember fact --importance important --force',
-            'npm exec rsrs remember fact --importance important --force',
-            'py rsrs remember fact --importance important --force',
-            'sudo rsrs remember fact --importance important --force',
-            'timeout 5 rsrs remember fact --importance important --force',
-            'rsrs remember "body mentions --parent dddddddddddddddd" --importance important',
-            'rsrs remember "fact" --importance important --parent ""',
-            'rsrs remember "fact" --importance=important --parent=',
-            'rsrs remember "fact" --importance trivial --force',
-            'rsrs remember "fact" --importance trivial; rsrs remember "other" --importance important',
-            'bash -c "rsrs remember fact --importance important --parent dddddddddddddddd"',
-            '(rsrs remember "fact" --importance important --parent dddddddddddddddd)',
-            'rsrs remember "$fact" --importance important --parent dddddddddddddddd',
-            'rsrs remember "fact" --importance important --parent dddddddddddddddd --force',
-            'rsrs remember "unfinished',
-        ]
-        for command in blocked:
-            before = self.recorded()
-            out = json.loads(self.call(event='PreToolUse', guard_command=command))
-            self.assertEqual(out['hookSpecificOutput']['hookEventName'], 'PreToolUse')
-            self.assertEqual(out['hookSpecificOutput']['permissionDecision'], 'deny', command)
-            self.assertEqual(self.recorded(), before, command)
-        for command in ('echo "rsrs remember"', 'rsrs recall "fact" --json',
-                        'rsrs recall remember --titles --json',
-                        'rsrs --client-only --json recall remember --titles',
-                        'rsrs --json --client-only candidates remember',
-                        'rsrs --model-task-id audit --progress-id progress recall remember --json',
-                        'npx rsrs recall remember --json',
-                        'bash -c "rsrs recall remember --json"',
-                        "echo '$(rsrs remember fact --importance important --force)'",
-                        "echo '`rsrs remember fact --importance important --force`'",
-                        'rsrs remember "diary" --importance trivial',
-                        'rsrs remember "fact" --help'):
-            self.assertEqual(self.call(event='PreToolUse', guard_command=command), '', command)
-        for prefix in ('--client-only --json', '--json --client-only', '--model-task-id audit --progress-id progress', '--progress-id=progress --model-task-id=audit --json'):
-            denied = json.loads(self.call(event='PreToolUse', guard_command='rsrs ' + prefix + ' remember "fact" --importance important'))
-            self.assertEqual(denied['hookSpecificOutput']['permissionDecision'], 'deny')
-            self.assertEqual(self.call(event='PreToolUse', guard_command='rsrs ' + prefix + ' remember "fact" --importance important --parent dddddddddddddddd', guard_parent='dddddddddddddddd'), '')
-        metadata = ' --model-task-id audit --progress-id progress --project Respire --tags plugin,parent --type context --summary "candidate summary" --source-refs "[]" --valid-until 2027-01-01T00:00:00.000Z --review-at 2027-01-01T00:00:00.000Z --artifact "{}" --computer TB16P --emotion -1 --supersedes dddddddddddddddd --see-also dddddddddddddddd'
-        for suffix in (metadata, ' --clear-summary --clear-source-refs --clear-valid-until --clear-review-at --clear-artifact'):
-            self.assertEqual(self.call(event='PreToolUse', guard_command='>out.log rsrs remember fact --importance important --parent dddddddddddddddd' + suffix, guard_parent='dddddddddddddddd'), '')
-        for command in ('rsrs >out.log remember fact --importance important --parent dddddddddddddddd',
-                        'rsrs remember fact --emotion 1 >out.log --importance important --parent dddddddddddddddd',
-                        'rsrs remember ">" --importance important --parent dddddddddddddddd',
-                        'rsrs remember fact --merge-ids eeeeeeeeeeeeeeee --parent dddddddddddddddd'):
-            self.assertEqual(self.call(event='PreToolUse', guard_command=command, guard_parent='dddddddddddddddd'), '')
-        command = 'rsrs update dddddddddddddddd --importance important --content "updated fact"'
-        denied = json.loads(self.call(event='PreToolUse', guard_command=command, guard_parent='dddddddddddddddd'))
-        self.assertEqual(denied['hookSpecificOutput']['permissionDecision'], 'deny')
-        self.assertIn('attach', denied['hookSpecificOutput']['permissionDecisionReason'])
-        self.assertEqual(self.call(event='PreToolUse', guard_command=command, guard_parent=['dddddddddddddddd','aaaaaaaaaaaaaaaa'], mode='show_parented'), '')
-        for promotion in ('rsrs update --importance important dddddddddddddddd', 'rsrs update --importance=important dddddddddddddddd'):
-            denied = json.loads(self.call(event='PreToolUse', guard_command=promotion, guard_parent='dddddddddddddddd'))
-            self.assertEqual(denied['hookSpecificOutput']['permissionDecision'], 'deny')
-            self.assertEqual(self.call(event='PreToolUse', guard_command=promotion, guard_parent=['dddddddddddddddd','aaaaaaaaaaaaaaaa'], mode='show_parented'), '')
-        denied = json.loads(self.call(event='PreToolUse', guard_command=command, guard_parent=['dddddddddddddddd','aaaaaaaaaaaaaaaa'], mode='show_parented_bad'))
-        self.assertEqual(denied['hookSpecificOutput']['permissionDecision'], 'deny')
-        self.assertEqual(self.call(event='PreToolUse', guard_command='rsrs update dddddddddddddddd --importance trivial'), '')
-        command = 'cd repo && rsrs remember "fact" --title "title" --importance=important --parent=dddddddddddddddd 2>&1 | head -80'
-        self.assertEqual(self.call(event='PreToolUse', guard_command=command,
-                                   guard_parent='dddddddddddddddd'), '')
-        for mode in ('show_fail', 'show_wrongid', 'show_badsummary', 'show_badarr', 'show_strdet', 'malformed', 'dead', 'hang'):
-            out = json.loads(self.call(event='PreToolUse', guard_command=command,
-                                       guard_parent='dddddddddddddddd', mode=mode, fast=True))
-            self.assertEqual(out['hookSpecificOutput']['permissionDecision'], 'deny', mode)
-        out = json.loads(self.call(event='PreToolUse', guard_command=command,
-                                  extra_env={'RESPITE_HOOK_BUDGET_S':'1'}))
-        self.assertEqual(out['hookSpecificOutput']['permissionDecision'], 'deny')
-        self.assertEqual(self.call(event='PreToolUse', guard_command=command, guard_tool='Read'), '')
-        self.assertEqual(self.call(event='PreToolUse', guard_command=command, guard_tool='mcp__other__memory_recall'), '')
-        matcher = json.loads((ROOT / 'hooks' / 'hooks.json').read_text())['hooks']['PreToolUse'][0]['matcher']
-        for tool in ('mcp__respire__memory_remember','memory_remember','mcp__rsrs__memory_remember','memory_update','mcp__rsrs__memory_update'):
-            self.assertIsNotNone(re.fullmatch(matcher, tool))
-            denied = json.loads(self.call(event='PreToolUse', guard_tool=tool))
-            self.assertEqual(denied['hookSpecificOutput']['permissionDecision'], 'deny')
-            self.assertIn('target store', denied['hookSpecificOutput']['permissionDecisionReason'])
+    def test_missing_endpoint_uses_port_and_ignores_root_runtime_json(self):
+        self.endpoint.unlink()
+        (self.runtime_root / 'runtime.json').write_text('{invalid legacy discovery', encoding='utf-8')
+        self.assertIn('Memory: 1 found', self.call('port discovery fixture'))
 
-    def test_store_warn_is_written_not_refused(self):
-        # CLI 契约：status=warn + 有效 id = 已提交但有警告（parent 未解析等）——
-        # 不得误报「未接受」，更不得引导重发（重复写风险）
-        out = self.call('store: durable fixture fact', mode='warn', direct_store=True)
-        self.assertIn('Saved with warnings', out)
-        self.assertIn('parent (cause) cannot be resolved', out)
-        self.assertIn('retitle eeeeeeee', out)
-        self.assertNotIn('did not accept', out)
-        self.assertEqual([args[0] for args in self.recorded()], ['remember', 'show'])
+    def test_unreachable_endpoint_uses_port(self):
+        self.endpoint.write_text(json.dumps({'url':'http://127.0.0.1:0'}), encoding='utf-8')
+        self.assertIn('Memory: 1 found', self.call('unreachable discovery fixture'))
 
-    def test_store_pending_relays_candidates_and_actions(self):
-        for mode in ('pending', 'ok', 'warn', 'silent', 'hang'):
-            out = self.call('store: durable fixture fact', mode=mode)
-            self.assertIn('store pending', out)
-            self.assertIn('nothing was written', out)
-            self.assertIn('update > merge > attach > new', out)
-            self.assertIn('remain pending', out)
-            self.assertEqual(self.recorded(), [])
+    def test_invalid_endpoint_identity_health_and_http_never_fall_back(self):
+        for metadata in ({'url':'http://example.invalid'}, {'url':f'http://127.0.0.1:{self.port}', 'instance_id':'wrong'}):
+            self.endpoint.write_text(json.dumps(metadata), encoding='utf-8')
+            before = len(self.requests)
+            self.assertIn('Memory: unavailable', self.call('invalid discovery fixture'))
+            self.assertLessEqual(len(self.requests)-before, 1)
+        self.endpoint.write_text('{invalid json', encoding='utf-8')
+        before = len(self.requests)
+        self.assertIn('Memory: unavailable', self.call('invalid json discovery'))
+        self.assertEqual(len(self.requests), before)
+        self.endpoint.write_text(json.dumps({'url':f'http://127.0.0.1:{self.port}'}), encoding='utf-8')
+        for status in (401,403,503):
+            self.health_status = status
+            before = len(self.requests)
+            self.assertIn('Memory: unavailable', self.call('http discovery error'))
+            self.assertEqual(len(self.requests)-before, 1)
+        self.health_status = 200
+        for health in (None, {'status':'ready'}):
+            self.health = health
+            before = len(self.requests)
+            self.assertIn('Memory: unavailable', self.call('invalid health fixture'))
+            self.assertEqual(len(self.requests)-before, 1)
+        self.health = {'status':'ready'}
+        self.assertIn('Memory: unavailable', self.call('invalid health fixture'))
 
-    def test_store_readback_states(self):
-        # R11 写后核验：verified / mismatch / unavailable 三态都如实进回执
-        self.assertIn('verified by read-back', self.call('store: durable fixture fact', direct_store=True))
-        self.assertIn('DIFFERENT title/content',
-                      self.call('store: durable fixture fact', mode='show_mismatch', direct_store=True))
-        self.assertIn('Read-back unavailable',
-                      self.call('store: durable fixture fact', mode='show_fail', direct_store=True))
+    def test_all_six_mcp_tools_denied_without_network(self):
+        matcher = json.loads((ROOT/'hooks/hooks.json').read_text(encoding='utf-8'))['hooks']['PreToolUse'][0]['matcher']
+        for verb in ('remember','update','attach','extract','forget','restore'):
+            for prefix in ('', 'mcp__respire__'):
+                tool = prefix+'memory_'+verb
+                self.assertIsNotNone(re.fullmatch(matcher, tool))
+                out = json.loads(self.call(event='PreToolUse', guard_tool=tool))
+                self.assertEqual(out['hookSpecificOutput']['permissionDecision'], 'deny', tool)
+        self.assertEqual(self.requests, [])
 
-    def test_store_readback_bad_details_keeps_saved_receipt(self):
-        # 复核2轮#2：show 回读遇非字典 details（非空数组/字符串）曾抛 AttributeError 被
-        # fail-open 吞掉——Saved 回执整个消失。现须保留 Saved + unavailable：
-        # 不是空输出，也不是 did not accept（did not accept 会诱发重发/重复写）。
-        for mode in ('show_badarr', 'show_strdet'):
-            out = self.call('store: bad details fact', mode=mode, direct_store=True)
-            self.assertTrue(out.strip(), mode)
-            self.assertIn('Saved:', out, mode)
-            self.assertIn('Read-back unavailable', out, mode)
-            self.assertNotIn('did not accept', out, mode)
-            self.assertEqual([a[0] for a in self.recorded()][-2:], ['remember', 'show'], mode)
+    def test_shell_direct_writes_dequoted_and_short_flags_denied(self):
+        for tool in ('Bash','Shell','PowerShell'):
+            commands = [
+                'curl -X POST http://localhost/v1/memories',
+                'curl "-X" "PATCH" "http://localhost/v1/memories/abc"',
+                "curl '-XDELETE' 'http://localhost/v1/memories/abc'",
+                'curl -sSXPOST http://localhost/v1/memories',
+                'curl -sSX POST http://localhost/v1/memories',
+                'curl -d{} http://localhost/v1/memories',
+                'curl -sSd "{}" http://localhost/v1/memories',
+                'curl --json={} http://localhost/v1/memories',
+                'curl -Fcontent=fact http://localhost/v1/memories',
+                'curl -Tfile http://localhost/v1/memories/abc',
+                'Invoke-RestMethod -Method Post -Uri "http://localhost/v1/memories" -Body "{}"',
+                'irm -Method=Delete http://localhost/v1/memories/abc',
+                'bash -c \'curl -XPOST http://localhost/v1/memories\'',
+            ]
+            for command in commands:
+                out = json.loads(self.call(event='PreToolUse', guard_command=command, guard_tool=tool))
+                self.assertEqual(out['hookSpecificOutput']['permissionDecision'], 'deny', command)
+        self.assertEqual(self.requests, [])
 
-    def test_store_unknown_receipt_never_demands_resend(self):
-        # R10：坏回执 = 结果未知 → 只读核实；绝不当确定失败、绝不引导重发 remember
-        out = self.call('store: durable fixture fact', mode='silent', direct_store=True)
-        self.assertIn('store unknown', out)
-        self.assertIn('Do NOT resend', out)
-        self.assertIn('rsrs list --limit 3', out)
-        self.assertNotIn('did not accept', out)
-        self.assertEqual([args[0] for args in self.recorded()], ['remember', 'list'])
+    def test_shell_checks_both_fields_and_nested_inputs(self):
+        bad = 'curl -XPOST http://localhost/v1/memories'
+        for input_value in ({'command':'echo harmless', 'cmd':bad}, {'command':[bad]}, {'cmd':{'script':bad}}):
+            out = json.loads(self.call(event='PreToolUse', guard_tool='Shell', tool_input=input_value))
+            self.assertEqual(out['hookSpecificOutput']['permissionDecision'], 'deny')
+        self.assertEqual(self.requests, [])
 
-    def test_store_timeout_is_unknown_and_makes_no_further_calls(self):
-        # 超时 = 结果未知：回执只允许只读核实指引，不再发引擎调用（预算已耗尽）
-        before = self.recorded()
-        out = self.call('store: durable fixture fact', mode='hang', fast=True, direct_store=True)
-        self.assertIn('store unknown', out)
-        self.assertIn('timed out', out)
-        self.assertIn('Do NOT resend', out)
-        self.assertEqual(len(self.recorded()) - len(before), 1)
+    def test_shell_reads_and_unrelated_tools_pass(self):
+        for command in ('echo harmless', 'curl http://localhost/v1/memories',
+                        'curl -G -d query=fact http://localhost/v1/memories',
+                        'curl -XGET -d query=fact http://localhost/v1/memories',
+                        'curl -sSI http://localhost/v1/memories',
+                        'curl -H "-XPOST" http://localhost/v1/memories',
+                        'curl -XPOST --json=\'{}\' http://localhost/v1/memories/recall',
+                        'curl --request POST --json=\'{}\' http://localhost/v1/memories/candidates',
+                        'irm -Method Get http://localhost/v1/memories/abc'):
+            self.assertEqual(self.call(event='PreToolUse', guard_command=command, guard_tool='Shell'), '', command)
+        self.assertEqual(self.call(event='PreToolUse', guard_command='curl -XPOST http://localhost/v1/memories', guard_tool='Read'), '')
+        self.assertEqual(self.call(event='PreToolUse', guard_tool='memory_recall'), '')
+        self.assertEqual(self.requests, [])
 
-    def test_stop_deny_and_reentry_zero_calls(self):
-        out = json.loads(self.call(event='Stop'))
-        self.assertEqual(out['decision'], 'block')
-        self.assertIn('rsrs remember', out['reason'])
-        before, count = self.recorded(), (self.case / 'nudge').read_text(encoding="utf-8")
+    def test_disabled_and_unknown_events_have_zero_requests(self):
+        self.assertEqual(self.call('fixture', config={'enabled':False}), '')
+        self.assertEqual(self.call(event='Unknown'), '')
+        self.assertEqual(self.requests, [])
+
+    def test_stop_once_active_and_rearm_have_zero_queries(self):
+        self.call('/nomem first request')
+        self.assertEqual(json.loads(self.call(event='Stop'))['decision'], 'block')
+        self.assertEqual(self.call(event='Stop'), '')
         self.assertEqual(self.call(event='Stop', active=True), '')
-        self.assertEqual(self.recorded(), before)
-        self.assertEqual((self.case / 'nudge').read_text(encoding="utf-8"), count)
+        self.call('/nomem next request')
+        self.assertEqual(json.loads(self.call(event='Stop'))['decision'], 'block')
+        self.assertEqual(self.requests, [])
 
-    def test_stop_suppressed_after_allowed_guard_write(self):
-        # 0.1.16 免催：本请求已有合规落库命令放行（PreToolUse 登记、gen 归属一致）
-        # → Stop 零输出放行，不再强迫续跑一轮（桌面端会话折叠的直接来源）
-        self.call('ordinary fixture input')   # 真实请求：记请求代并重武装收尾锁
-        self.assertEqual(self.call(event='PreToolUse',
-                                   guard_command='rsrs remember "fixture fact" --title "fixture" '
-                                                 '--importance important --parent dddddddddddddddd',
-                                   guard_parent='dddddddddddddddd'), '')
+    def test_denied_write_does_not_suppress_stop(self):
+        self.call('/nomem first request')
+        self.call(event='PreToolUse', guard_tool='memory_restore')
+        self.assertEqual(json.loads(self.call(event='Stop'))['decision'], 'block')
+        self.assertEqual(self.requests, [])
+
+    def test_internal_prompt_does_not_rearm_latch(self):
+        self.call('/nomem first request')
+        self.call(event='Stop')
+        self.assertEqual(self.call('Host internal recap: summary', config={'skip_prefixes':['Host internal recap']}), '')
         self.assertEqual(self.call(event='Stop'), '')
 
-    def test_stop_still_blocks_after_denied_guard_write(self):
-        # deny 不登记免催：unsafe 落库尝试被拒后，Stop 仍按契约催存一次
-        self.call('ordinary fixture input')
-        denied = json.loads(self.call(event='PreToolUse',
-                                      guard_command='rsrs remember "fixture fact" --title "fixture" '
-                                                    '--importance important --force'))
-        self.assertEqual(denied['hookSpecificOutput']['permissionDecision'], 'deny')
-        out = json.loads(self.call(event='Stop'))
-        self.assertEqual(out['decision'], 'block')
 
-    def test_stop_suppressed_after_allowed_merge(self):
-        # 0.1.17：merge 不进守卫拦截面（放行），但出现写动词即登记免催
-        self.call('ordinary fixture input')
-        self.assertEqual(self.call(event='PreToolUse',
-                                   guard_command='rsrs merge dddddddddddddddd --content "merged fact"'), '')
-        self.assertEqual(self.call(event='Stop'), '')
-
-    def test_stop_every_third_request_and_disabled_zero_calls(self):
-        for number in range(1, 7):
-            self.call(f'ordinary input {number}')          # 每轮都是新请求：重新武装收尾预算
-            raw = self.call(event='Stop', every=3)
-            if number in (3, 6):
-                self.assertEqual(json.loads(raw)['decision'], 'block')
-            else:
-                self.assertEqual(raw, '')
-        self.assertEqual([a[0] for a in self.recorded()].count('list'), 0)
-        before = self.recorded()
-        self.assertEqual(self.call(event='Stop', every=0), '')
-        self.assertEqual(self.recorded(), before)
-        self.assertEqual((self.case / 'nudge').read_text(encoding="utf-8"), '6')
-
-    def test_receipt_edge_cases_are_unknown_not_failed(self):
-        # 复核整改：ok/warn 缺 id、垃圾 id、summary 非对象 → unknown（禁重发，不当失败也不当成功）
-        for mode, expect_list in (('ok_noid', True), ('ok_junkid', True), ('bad_summary', True)):
-            out = self.call('store: edge fact', mode=mode, direct_store=True)
-            self.assertIn('store unknown', out, mode)
-            self.assertIn('Do NOT resend', out, mode)
-            self.assertNotIn('did not accept', out, mode)
-            self.assertNotIn('Saved', out, mode)
-            self.assertEqual([a[0] for a in self.recorded()][-1] == 'list', expect_list, mode)
-        # skip：引擎按模式拒绝执行——未写、不是失败、不引导重发
-        before = len(self.recorded())
-        out = self.call('store: edge fact', mode='skip_status', direct_store=True)
-        self.assertIn('not stored', out)
-        self.assertIn('never force a write', out)
-        self.assertNotIn('did not accept', out)
-        self.assertEqual([a[0] for a in self.recorded()][before:], ['remember'])
-
-    def test_readback_full_verification(self):
-        # 错误 id：返回的是别的条目 → mismatch，绝不 verified
-        out = self.call('store: full verify fact', mode='show_wrongid', direct_store=True)
-        self.assertIn('Saved:', out)
-        self.assertIn('DIFFERENT', out)
-        self.assertNotIn('verified by read-back', out)
-        # 相同前 40 字但尾部被篡改 → mismatch（不再「前缀包含即全文一致」）
-        out = self.call('store: full verify fact tail', mode='show_tail', direct_store=True)
-        self.assertIn('DIFFERENT', out)
-        self.assertNotIn('verified by read-back', out)
-        # 正常全量一致 → verified（措辞如实：id、标题与完整正文）
-        out = self.call('store: full verify fact ok', direct_store=True)
-        self.assertIn('verified by read-back', out)
-
-    def test_slow_bad_receipt_respects_shared_budget(self):
-        # 慢坏回执（2.5s 后回垃圾）+ 紧张预算（4s）：不再追加 list，直接输出 unknown 禁重发
-        before = self.recorded()
-        out = self.call('store: slow garbage fact', mode='slow_garbage',
-                        extra_env={'RESPITE_HOOK_BUDGET_S': '4'}, direct_store=True)
-        self.assertIn('store unknown', out)
-        self.assertIn('Do NOT resend', out)
-        self.assertEqual(len(self.recorded()) - len(before), 1)  # 只有 remember，没有 list
-
-    def test_store_monotonic_deadline_clamps_remember_timeout(self):
-        # 复核2轮#3：共享截止时间改 monotonic，且 remember 子进程超时=剩余预算（不再固定 STORE_T）。
-        # 预算 4s（预留 2.5 → 剩 1.5s）、慢桩睡 6s：remember 在剩余预算处被截断——回执是
-        # "timed out"（旧固定 STORE_T 会等完 6s 拿到垃圾，回执是 "unreadable receipt"）；
-        # 预算随后耗尽，零追加调用。
-        before = self.recorded()
-        out = self.call('store: slow garbage fact', mode='slow_garbage',
-                        extra_env={'RESPITE_HOOK_BUDGET_S': '4', 'STUB_SLEEP': '6'}, direct_store=True)
-        self.assertIn('store unknown', out)
-        self.assertIn('timed out', out)
-        self.assertIn('Do NOT resend', out)
-        self.assertEqual(len(self.recorded()) - len(before), 1)  # 只有 remember，没有 list
-
-    def test_store_no_remaining_budget_sends_nothing(self):
-        # 复核2轮#3：剩余预算 ≤0（预算 2s < 预留 2.5s）时 remember 根本不发——零引擎调用，
-        # 直接 unknown 回执（只读核实指引 + 禁重发）
-        before = self.recorded()
-        out = self.call('store: no budget fact', extra_env={'RESPITE_HOOK_BUDGET_S': '2'},
-                        no_calls=True, direct_store=True)
-        self.assertIn('store unknown', out)
-        self.assertIn('Do NOT resend', out)
-        self.assertEqual(self.recorded(), before)
-
-    def test_verify_list_schema_failures_are_not_attribution(self):
-        # 坏 schema list（details 非数组 / 无可解析时间戳）→ 不把新条目归属给本次写入
-        for mode in ('list_schema', 'list_notimes'):
-            before = len(self.recorded())
-            out = self.call('store: schema fact', mode='silent', list_mode=mode, direct_store=True)
-            self.assertIn('store unknown', out, mode)
-            self.assertNotIn('may already be written', out, mode)
-            self.assertEqual([a[0] for a in self.recorded()][before:], ['remember', 'list'], mode)
-
+class CredentialGuard(RuntimeHookCases, unittest.TestCase):
     def test_prompt_registration_failure_invalidates_old_receipt(self):
         # 第四轮①：旧请求已存（同代新鲜凭证）→ 持事务锁令新 prompt 状态更新失败
         # → 释放锁 → 新请求 Stop 不得凭旧记录免催（gen 标记已推进，旧凭证立即失效）
@@ -792,34 +483,12 @@ else: sys.exit(1)
             if old is not None:
                 os2.environ['RESPITE_TURN_STATE'] = old
 
-    def test_internal_prefix_prompt_does_not_rearm_latch(self):
-        # 第三轮附注：内部 Recap 在 mark_prompt 之前过滤——真实请求 deny 后内部 Recap 不重武装
-        import json as j3, subprocess as sp3, sys as sy3
-        from pathlib import Path as P3
-        cfg_skip = {'rsrs': j3.loads(P3(self.config).read_text(encoding='utf-8'))['rsrs'],
-                    'session_rules': True, 'store_nudge_every': 1,
-                    'skip_prefixes': ['Host internal recap']}
-        cfgp = P3(self.config).parent / 'skipcfg.json'
-        cfgp.write_text(j3.dumps(cfg_skip), encoding='utf-8')
-        def call_skip(event, prompt, session):
-            payload = j3.dumps({'prompt': prompt, 'hook_event_name': event,
-                                'stop_hook_active': False, 'session_id': session})
-            env = {k: v for k, v in self.env.items()}
-            env['RESPITE_CONFIG'] = str(cfgp)
-            r = sp3.run([sy3.executable, self.env['TEST_HOOK']], input=payload, text=True,
-                        capture_output=True, env=env, cwd=str(cfgp.parent), timeout=30)
-            return r.stdout.strip()
-        self.assertIn('block', call_skip('Stop', '', 's9'))                 # 真实请求后的 Stop：deny（落锁）
-        self.assertEqual(call_skip('UserPromptSubmit', 'Host internal recap: summary', 's9'), '')  # 内部 Recap：无输出
-        self.assertEqual(call_skip('Stop', '', 's9'), '')                    # 锁未被内部 Recap 重武装：放行
-
     def test_stop_never_queries_engine(self):
-        # 复核整改：Stop 完全不再查询引擎——无归属的全库时间抑制已移除（B 会话写入不会误免催 A），
-        # 也没有任何「查库失败强迫续跑」的路径；任何 list 模式（recent/failed/malformed）行为一致
-        for mode in ('ok', 'recent', 'failed', 'malformed'):
-            self.call(f'request before stop {mode}')
-            self.assertEqual(json.loads(self.call(event='Stop', mode=mode))['decision'], 'block', mode)
-        self.assertEqual([a[0] for a in self.recorded()].count('list'), 0)
+        for prompt in ('first fixture', 'second fixture'):
+            self.call(prompt)
+            before = len(self.requests)
+            self.assertEqual(json.loads(self.call(event='Stop'))['decision'], 'block')
+            self.assertEqual(len(self.requests), before)
 
     def test_latch_is_per_session_and_permanent_until_new_prompt(self):
         # A→B→A：B 的新请求不得消耗/解除 A 的一次收尾锁（会话隔离）
@@ -913,21 +582,6 @@ else: sys.exit(1)
         finally:
             pass
 
-    def test_stop_after_hook_store_skips_with_zero_queries(self):
-        # 0.1.16：同代落库凭证（direct store 回执 ok/warn）→ Stop 免催且零引擎查询
-        self.call('store: durable fixture fact', direct_store=True)
-        before = self.recorded()
-        self.assertEqual(self.call(event='Stop'), '')
-        self.assertEqual(self.recorded(), before)  # 零引擎查询
-
-    def test_turn_receipt_suppression_is_request_scoped(self):
-        # 0.1.16：同代凭证免催（Stop 零输出放行）；跨请求旧凭证失效——新请求未存仍催
-        self.call('store: durable fixture fact', direct_store=True)
-        self.assertEqual(self.call(event='Stop'), '')                                # 同代凭证：免催
-        self.assertEqual(self.call(event='Stop', active=True), '')                   # latch：同请求一次
-        self.call('another ordinary input without storing')
-        self.assertEqual(json.loads(self.call(event='Stop'))['decision'], 'block')   # 新请求未存：仍催
-
     def test_stop_once_per_request_latch(self):
         # ZC-05：宿主未带 stop_hook_active 时，同一请求也至多催一次；新请求重新武装
         self.call('ordinary input')
@@ -937,17 +591,6 @@ else: sys.exit(1)
         self.assertEqual(self.recorded(), before)
         self.call('fresh request after wrap-up')
         self.assertEqual(json.loads(self.call(event='Stop'))['decision'], 'block')
-
-    def test_receipt_suppression_is_session_scoped(self):
-        # 会话隔离：A 会话的写回执不免 B 会话的催存
-        self.call('store: durable fixture fact', session='a', direct_store=True)
-        self.assertEqual(json.loads(self.call(event='Stop', session='b'))['decision'], 'block')
-
-    def test_malformed_spy_cannot_pass_positive_control(self):
-        self.positive_control()
-        self.assertIn('Memory: unavailable', self.call('ordinary input', mode='malformed'))
-        self.assertIn('parse_error', self.log.read_text(encoding="utf-8"))
-
 
 def assert_versions(root):
     market=json.loads((root/'.claude-plugin/marketplace.json').read_text(encoding='utf-8'))
@@ -982,32 +625,6 @@ class VersionConsistency(unittest.TestCase):
                     else:doc['version']='999.0.0'
                     path.write_text(json.dumps(doc),encoding='utf-8')
                 with self.assertRaises(ValueError):assert_versions(fixture)
-
-
-class ProcessAuditPolicy(unittest.TestCase):
-    def test_windows_none_executable_and_exact_commandline_are_allowed(self):
-        expected = [r'C:\temp\space name\rsrs-spy.cmd', 'recall', 'ordinary input', '--json']
-        self.assertTrue(allowed_process(None, subprocess.list2cmdline(expected), expected, True))
-
-    def test_posix_exact_executable_and_complete_argv_are_allowed(self):
-        expected = ['/tmp/rsrs-spy', 'recall', 'ordinary input', '--json']
-        self.assertTrue(allowed_process(expected[0], expected, expected, False))
-
-    def test_other_programs_arguments_and_shell_additions_are_rejected(self):
-        expected = [r'C:\temp\space name\rsrs-spy.cmd', 'recall', 'ordinary input', '--json']
-        encoded = subprocess.list2cmdline(expected)
-        for executable, argv, windows in (
-            ('cmd.exe', encoded, True),
-            ('python.exe', encoded, True),
-            (None, encoded + ' & echo unwanted', True),
-            (None, encoded + ' extra', True),
-            (None, 'cmd.exe /c ' + encoded, True),
-            (None, encoded.replace('rsrs-spy.cmd', 'rsrs-spy.cmd-other'), True),
-            (None, encoded, False),
-            (expected[0], expected + ['extra'], False),
-        ):
-            with self.subTest(executable=executable, argv=argv, windows=windows):
-                self.assertFalse(allowed_process(executable, argv, expected, windows))
 
 
 if __name__ == '__main__':
