@@ -560,7 +560,7 @@ function Test-InlineMemoryWrite([string]$payload, [bool]$httpIntent = $true) {
     $target = $payload -imatch '/v1/memories|\bRSRS_RPC_(?:PORT|URL)\b|https?://(?:localhost|127\.0\.0\.1|\[::1\])|\b15169\b'
     $intent = $payload -imatch '\b(?:POST|PUT|PATCH|DELETE)\b|--(?:data|json|form|upload|post)|-(?:body|infile|form)\b|-[dFTX]'
     if ($httpIntent) {
-        $intent = $intent -or $payload -imatch '\b(?:requests?|urlopen|fetch|send(?:all)?|connect|curl|wget|iwr|irm|invoke-(?:restmethod|webrequest))\b|\bhttps?(?:\s|\.)'
+        $intent = $intent -or $payload -imatch '\b(?:requests?|urlopen|fetch|send(?:all)?|connect|curl|wget|iwr|irm|invoke-(?:restmethod|webrequest)|nc|ncat|netcat|telnet|socat|openssl)\b|\bhttps?(?:\s|\.)'
     } else {
         $intent = $intent -or $payload -match '(?:^|\s)\w[\w.\[\]-]*(?::=|=(?!=))'
     }
@@ -648,6 +648,10 @@ function Test-ShellMemoryWrite($command) {
             $words = @($words | Select-Object -Skip $index)
         }
         if (-not $words.Count) { continue }
+        $dynamicRequest = ($segment | Where-Object { $_.Dynamic }) -and (
+            $executable -in @('rsrs','curl','wget','http','httpie','irm','iwr',
+                              'invoke-restmethod','invoke-webrequest','nc','ncat','netcat','socat','telnet') -or
+            ($words -join ' ') -imatch '/v1/memories|\b15169\b|RSRS_')
         if ($executable -match '^(?:bash|sh|pwsh|powershell|python(?:[23](?:\.\d+)?)?|node)$') {
             $inline = $false
             for ($index=1; $index -lt $words.Count; $index++) {
@@ -667,14 +671,16 @@ function Test-ShellMemoryWrite($command) {
                 }
             }
             if (-not $inline) {
-                foreach ($token in $segment) { if ($token.Dynamic) { return $true } }
+                if ($dynamicRequest) { return $true }
                 if (Test-InlineMemoryWrite ($words -join ' ') -httpIntent $false) { return $true }
             }
             continue
         }
         if ($executable -in @('echo','printf','grep','rg','cat','git')) { continue }
-        # Shell expansion prevents literal classification of a possible request.
-        foreach ($token in $segment) { if ($token.Dynamic) { return $true } }
+        if ($dynamicRequest) { return $true }
+        if ($executable -in @('nc','ncat','netcat','telnet','socat','openssl')) {
+            if (Test-InlineMemoryWrite $command) { return $true }
+        }
         if ($executable -eq 'rsrs') {
             foreach ($value in $words | Select-Object -Skip 1) {
                 if ($value -iin @('remember','update','attach','extract','forget','restore','merge')) { return $true }

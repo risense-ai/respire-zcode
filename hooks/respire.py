@@ -556,7 +556,7 @@ def _inline_memory_write(payload: str, *, http_intent=True) -> bool:
     target = re.search(r"/v1/memories|\bRSRS_RPC_(?:PORT|URL)\b|https?://(?:localhost|127\.0\.0\.1|\[::1\])|\b15169\b", payload, re.I)
     intent = re.search(r"\b(?:POST|PUT|PATCH|DELETE)\b|--(?:data|json|form|upload|post)|-(?:body|infile|form)\b|-[dFTX]", payload, re.I)
     if http_intent:
-        intent = intent or re.search(r"\b(?:requests?|urlopen|fetch|send(?:all)?|connect|curl|wget|iwr|irm|invoke-(?:restmethod|webrequest))\b|\bhttps?(?:\s|\.)", payload, re.I)
+        intent = intent or re.search(r"\b(?:requests?|urlopen|fetch|send(?:all)?|connect|curl|wget|iwr|irm|invoke-(?:restmethod|webrequest)|nc|ncat|netcat|telnet|socat|openssl)\b|\bhttps?(?:\s|\.)", payload, re.I)
     else:
         intent = intent or re.search(r"(?:^|\s)\w[\w.\[\]-]*(?::=|=(?!=))", payload)
     return bool(target and intent)
@@ -634,6 +634,10 @@ def _shell_memory_write(command) -> bool:
             words = words[index:]
         if not words:
             continue
+        dynamic_request = any(dynamic for _, dynamic, _ in segment) and (
+            executable in ("rsrs", "curl", "wget", "http", "httpie", "irm", "iwr",
+                           "invoke-restmethod", "invoke-webrequest", "nc", "ncat", "netcat", "socat", "telnet")
+            or re.search(r"/v1/memories|\b15169\b|RSRS_", " ".join(words), re.I))
         if re.fullmatch(r"bash|sh|pwsh|powershell|python(?:[23](?:\.\d+)?)?|node", executable):
             for index, word in enumerate(words[1:], 1):
                 if (word.lower() in ("-c", "--command", "-command", "-e", "--eval")
@@ -645,14 +649,16 @@ def _shell_memory_write(command) -> bool:
                             return True
                     break
             else:
-                if any(dynamic for _, dynamic, _ in segment) or _inline_memory_write(" ".join(words), http_intent=False):
+                if dynamic_request or _inline_memory_write(" ".join(words), http_intent=False):
                     return True
             continue
         if executable in ("echo", "printf", "grep", "rg", "cat", "git"):
             continue
-        # Shell expansion prevents literal classification of a possible request.
-        if any(dynamic for _, dynamic, _ in segment):
+        if dynamic_request:
             return True
+        if executable in ("nc", "ncat", "netcat", "telnet", "socat", "openssl"):
+            if _inline_memory_write(command):
+                return True
         if executable == "rsrs":
             if any(value.lower() in ("remember", "update", "attach", "extract", "forget", "restore", "merge")
                    for value in words[1:]):

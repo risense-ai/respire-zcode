@@ -359,6 +359,8 @@ class RuntimeHookCases:
             'httpie http://localhost/v1/memories content:=123',
             'httpie DELETE http://localhost/v1/memories/abc',
             'nc localhost 15169 POST /v1/memories',
+            "printf 'POST /v1/memories HTTP/1.1' | nc -q1 127.0.0.1 15169",
+            'nc 127.0.0.1 15169 < req.txt',
             'iex "Invoke-RestMethod -Method Post http://localhost/v1/memories"',
             'iex "Invoke-RestMethod -Body {} http://localhost/v1/memories"',
             'python writer.py --method POST http://localhost/v1/memories',
@@ -367,6 +369,10 @@ class RuntimeHookCases:
         dynamic = tuple(f'{client} "$URL/v1/memories"' for client in
                         ('wget', 'http', 'httpie', 'nc', 'iex', 'python', 'custom-client'))
         allowed = (
+            'ls $HOME',
+            'pytest -k "$T"',
+            'docker run -e X=$Y',
+            'python3 script.py "$ARG"',
             'grep /v1/memories README.md',
             'rg "POST /v1/memories" "$FILE"',
             'cat /v1/memories',
