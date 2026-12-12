@@ -107,7 +107,7 @@ class RuntimeHookCases:
                     '-File', str(hook_path or ROOT / 'scripts/respire.ps1'), event]
         else:
             launcher = ("import sys,runpy; sys.path.insert(0,sys.argv[1]); "
-                        "sys.addaudithook(lambda event,args: (_ for _ in ()).throw(AssertionError('subprocess forbidden')) "
+                        "sys.addaudithook(lambda event,args: (_ for _ in ()).throw(SystemExit(91)) "
                         "if event=='subprocess.Popen' else None); "
                         "sys.argv=[sys.argv[2],sys.argv[3]]; runpy.run_path(sys.argv[0],run_name='__main__')")
             argv = [sys.executable, '-B', '-c', launcher, str(ROOT / 'hooks'), str(hook_path or ROOT / 'hooks/respire.py'), event]
@@ -207,6 +207,19 @@ class RuntimeHookCases:
         self.endpoint.write_text(json.dumps({'url':'http://127.0.0.1:0'}), encoding='utf-8')
         self.assertIn('Memory: 1 found', self.call('unreachable discovery fixture'))
 
+    def test_endpoint_health_timeout_uses_port(self):
+        class SlowHealth(BaseHTTPRequestHandler):
+            def do_GET(self):
+                threading.Event().wait(3)
+
+        slow = ThreadingHTTPServer(('127.0.0.1', 0), SlowHealth)
+        threading.Thread(target=slow.serve_forever, kwargs={'poll_interval':0.01}, daemon=True).start()
+        self.addCleanup(slow.server_close)
+        self.addCleanup(slow.shutdown)
+        self.endpoint.write_text(json.dumps({'url':f'http://127.0.0.1:{slow.server_port}'}), encoding='utf-8')
+        self.assertIn('Memory: 1 found', self.call('timeout discovery fixture'))
+        self.assertEqual([r[1] for r in self.requests], ['/v1/health', '/v1/memories/recall'])
+
     def test_invalid_endpoint_identity_health_and_http_never_fall_back(self):
         self.endpoint.write_text(json.dumps({'url':'http://example.invalid'}), encoding='utf-8')
         before = len(self.requests)
@@ -271,6 +284,82 @@ class RuntimeHookCases:
             for command in commands:
                 out = json.loads(self.call(event='PreToolUse', guard_command=command, guard_tool=tool))
                 self.assertEqual(out['hookSpecificOutput']['permissionDecision'], 'deny', command)
+        self.assertEqual(self.requests, [])
+
+    def test_shell_launchers_and_webrequest_clients(self):
+        wrappers = (
+            '{}', 'cmd /c {}', 'cmd /d /s /c "{}"',
+            'env {}', 'env -u OLD MODE=fixture {}', 'command -p {}',
+            'exec -a fixture {}', 'sudo -n -u tester {}', 'npx --yes {}',
+            'npx --package fixture {}', 'timeout 5s {}', 'timeout -s TERM -k 1s 5s {}',
+            'Start-Process {}', 'Start-Process -FilePath {}',
+            'MODE=fixture {}', '{{ {}; }}',
+            'env MODE=fixture command timeout 5s {}', 'command {} -v',
+            "env sh -c '{}'", 'sudo env MODE=fixture {}',
+            'Start-Process curl -ArgumentList "{}"',
+        )
+        for wrapper in wrappers:
+            for method, denied in (('POST', True), ('GET', False)):
+                payload = f'curl -X{method} http://localhost/v1/memories'
+                if '-ArgumentList' in wrapper:
+                    payload = payload.removeprefix('curl ')
+                command = wrapper.format(payload)
+                with self.subTest(command=command):
+                    out = self.call(event='PreToolUse', guard_command=command)
+                    if denied:
+                        self.assertEqual(json.loads(out)['hookSpecificOutput']['permissionDecision'], 'deny')
+                    else:
+                        self.assertEqual(out, '')
+        for client in ('iwr', 'Invoke-WebRequest'):
+            for method, denied in (('Post', True), ('Get', False)):
+                command = f'env {client} -Method {method} -Uri http://localhost/v1/memories'
+                with self.subTest(command=command):
+                    out = self.call(event='PreToolUse', guard_command=command, guard_tool='PowerShell')
+                    if denied:
+                        self.assertEqual(json.loads(out)['hookSpecificOutput']['permissionDecision'], 'deny')
+                    else:
+                        self.assertEqual(out, '')
+        for command in ('command -v curl', 'sudo echo "curl -XPOST http://localhost/v1/memories"',
+                        'env MODE=fixture echo "rsrs remember fact"'):
+            self.assertEqual(self.call(event='PreToolUse', guard_command=command), '', command)
+        self.assertEqual(self.requests, [])
+
+    def test_shell_audit_parameter_and_escape_regressions(self):
+        wrappers = (
+            'Start-Process -ArgumentList "-X{method} {url}" -FilePath curl',
+            'Start-Process -FilePath curl -ArgumentList "-X{method} {url}"',
+            'Start-Process -Wait -ArgumentList "-X{method} {url}" -FilePath curl -NoNewWindow',
+            'env -S "curl -X{method} {url}"',
+            'env -u OLD -S "curl -X{method}" {url}',
+            'sudo -D /tmp curl -X{method} {url}',
+            'cmd /c curl -^X{method} {url}',
+            'cmd /d /s /c "curl -^X{method} {url}"',
+        )
+        cases = []
+        for wrapper in wrappers:
+            for method in ('POST', 'GET'):
+                cases.append((wrapper.format(method=method, url='http://localhost/v1/memories'), method == 'POST'))
+        for client in ('iwr', 'Invoke-WebRequest', 'irm', 'Invoke-RestMethod'):
+            for option in ('-Met', '-Method', '-CM'):
+                for method in ('Post', 'Get'):
+                    cases.append((f'{client} {option} {method} -Uri http://localhost/v1/memories', method == 'Post'))
+            for option in ('-Body', '-InFile', '-Form'):
+                for route in ('memories', 'memories/recall'):
+                    cases.append((f'{client} -Uri http://localhost/v1/{route} {option} fixture', route == 'memories'))
+                cases.append((f'{client} -Method Get -Uri http://localhost/v1/memories {option} fixture', False))
+        cases.extend((command, False) for command in (
+            'env -S "echo curl -XPOST http://localhost/v1/memories"',
+            'sudo -D /tmp echo "curl -XPOST http://localhost/v1/memories"',
+            'cmd /c echo "curl -^XPOST http://localhost/v1/memories"',
+            'Start-Process -ArgumentList "curl -XPOST http://localhost/v1/memories" -FilePath echo',
+        ))
+        for command, denied in cases:
+            with self.subTest(command=command):
+                out = self.call(event='PreToolUse', guard_command=command, guard_tool='PowerShell')
+                if denied:
+                    self.assertEqual(json.loads(out)['hookSpecificOutput']['permissionDecision'], 'deny')
+                else:
+                    self.assertEqual(out, '')
         self.assertEqual(self.requests, [])
 
     def test_shell_curl_next_checks_each_transfer(self):
@@ -451,6 +540,14 @@ class RuntimeHookCases:
 
 
 class CredentialGuard(RuntimeHookCases, unittest.TestCase):
+    def test_subprocess_audit_hook_escapes_exception_handlers(self):
+        fixture = self.case / 'subprocess_probe.py'
+        fixture.write_text('import subprocess, sys\ntry:\n'
+                           '    subprocess.run([sys.executable, "-c", "pass"])\n'
+                           'except Exception:\n    pass\n', encoding='utf-8')
+        with self.assertRaisesRegex(AssertionError, '91 != 0'):
+            self.call(hook_path=fixture)
+
     def test_prompt_registration_failure_invalidates_old_state(self):
         from unittest.mock import patch
         import respire as mod

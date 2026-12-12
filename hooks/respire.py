@@ -572,10 +572,55 @@ def _shell_memory_write(command) -> bool:
             segment.append(token)
     for segment in segments:
         words = [value for value, _, operator in segment if not operator]
+        while words:
+            executable = re.split(r"[/\\]", words[0])[-1].lower()
+            executable = re.sub(r"\.(?:exe|cmd|ps1)$", "", executable)
+            if words[0] == "{" or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]):
+                words = words[1:]
+                continue
+            if executable == "cmd":
+                index = next((i for i, word in enumerate(words) if word.lower() in ("/c", "/k")), len(words))
+                words = [re.sub(r"\^(.)", r"\1", word) for word in words[index + 1:]]
+                if len(words) == 1:
+                    if _shell_memory_write(words[0]):
+                        return True
+                    words = []
+                continue
+            if executable == "start-process":
+                path = next((i for i, word in enumerate(words) if word.lower() == "-filepath"), 0)
+                args = next((i for i, word in enumerate(words) if word.lower() == "-argumentlist"), None)
+                if args is None:
+                    words = words[path + 1:]
+                else:
+                    words = words[path + 1:path + 2] + [value for word in words[args + 1:args + 2]
+                             for value, _, operator in _bash_tokens(word) if not operator]
+                continue
+            options = {
+                "env": ("-u", "--unset", "-C", "--chdir"), "command": (), "exec": ("-a",),
+                "sudo": ("-u", "--user", "-g", "--group", "-h", "--host", "-p", "--prompt", "-C", "--close-from", "-D", "--chdir"),
+                "npx": ("-p", "--package", "--userconfig", "--cache"),
+                "timeout": ("-s", "--signal", "-k", "--kill-after"),
+            }
+            if executable not in options:
+                break
+            index = 1
+            while index < len(words) and words[index].startswith("-"):
+                option = words[index]
+                if executable == "env" and option in ("-S", "--split-string") and index + 1 < len(words):
+                    words = words[:index] + [value for value, _, operator in _bash_tokens(words[index + 1])
+                                            if not operator] + words[index + 2:]
+                    continue
+                if executable == "command" and option in ("-v", "-V"):
+                    index = len(words)
+                    break
+                index += 2 if option in options[executable] else 1
+                if option == "--":
+                    break
+            if executable == "timeout":
+                index += 1  # The duration precedes the launched command.
+            words = words[index:]
         if not words:
             continue
-        executable = re.split(r"[/\\]", words[0])[-1].lower()
-        executable = re.sub(r"\.(?:exe|cmd|ps1)$", "", executable)
         if re.fullmatch(r"bash|sh|pwsh|powershell|python(?:[23](?:\.\d+)?)?|node", executable):
             for index, word in enumerate(words[1:], 1):
                 if (word.lower() in ("-c", "--command", "-command", "-e", "--eval")
@@ -584,7 +629,7 @@ def _shell_memory_write(command) -> bool:
                         return True
                     break
             continue
-        if executable not in ("curl", "irm", "invoke-restmethod", "rsrs"):
+        if executable not in ("curl", "irm", "invoke-restmethod", "iwr", "invoke-webrequest", "rsrs"):
             continue
         # A recognized client with shell expansion cannot be classified literally.
         if any(dynamic for _, dynamic, _ in segment):
@@ -599,6 +644,8 @@ def _shell_memory_write(command) -> bool:
         while i <= len(words):
             word = words[i] if i < len(words) else "--next"
             lower = word.lower()
+            method_option = lower.split("=", 1)[0] in (
+                "--request", "-me", "-met", "-meth", "-metho", "-method", "-cm", "-custommethod")
             short_method = re.fullmatch(r"-[sSkLfvi]*X(.*)", word)
             short_body = re.fullmatch(r"-[sSkLfvi]*[dFT](.*)", word)
             if word == "--next" or re.fullmatch(r"-[sSkLfvi:]*:[sSkLfvi:]*", word):
@@ -610,10 +657,10 @@ def _shell_memory_write(command) -> bool:
                         return True
                 method, has_body, get, head = None, False, False, False
                 start = i + 1
-            elif lower in ("--request", "-method") or (short_method and not short_method[1]):
+            elif (method_option and "=" not in word) or (short_method and not short_method[1]):
                 i += 1
                 method = words[i].upper() if i < len(words) else "UNKNOWN"
-            elif lower.startswith(("--request=", "-method=")):
+            elif method_option:
                 method = word.split("=", 1)[1].upper()
             elif short_method:
                 method = short_method[1].upper()
@@ -621,7 +668,7 @@ def _shell_memory_write(command) -> bool:
                 get = True
             elif word == "--head" or re.fullmatch(r"-[sSkLfvi]*I", word):
                 head = True
-            elif (lower.startswith(("--data", "--json", "--form", "--upload-file", "-body"))
+            elif (lower.startswith(("--data", "--json", "--form", "--upload-file", "-body", "-infile", "-form"))
                   or short_body):
                 has_body = True
                 if (short_body and not short_body[1]) or (not short_body and "=" not in word):

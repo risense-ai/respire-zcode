@@ -135,16 +135,6 @@ function Invoke-RuntimeHttp([hashtable]$runtime, [string]$url, [string]$path, [s
     return Invoke-RestMethod @options
 }
 
-function Test-RuntimeTimeout($errorRecord) {
-    $exception = $errorRecord.Exception
-    while ($null -ne $exception) {
-        if (($exception -is [Net.WebException] -and $exception.Status -eq [Net.WebExceptionStatus]::Timeout) -or
-                $exception -is [TimeoutException] -or $exception -is [Threading.Tasks.TaskCanceledException]) { return $true }
-        $exception = $exception.InnerException
-    }
-    return $false
-}
-
 function Test-RuntimeUnreachable($errorRecord) {
     $exception = $errorRecord.Exception
     while ($null -ne $exception) {
@@ -186,7 +176,7 @@ function Connect-Runtime([hashtable]$runtime) {
         $reachable = $true
         try { $health = Invoke-RuntimeHttp $runtime $url '/v1/health' 'GET' $null $T_PROBE }
         catch {
-            if ((Test-RuntimeTimeout $_) -or -not (Test-RuntimeUnreachable $_)) { throw }
+            if (-not (Test-RuntimeUnreachable $_)) { throw }
             $reachable = $false
         }
         if ($reachable) {
@@ -569,7 +559,7 @@ function Test-ShellMemoryWrite($command) {
         foreach ($value in $command.Values) { if (Test-ShellMemoryWrite $value) { return $true } }
         return $false
     }
-    if ($command -is [pscustomobject]) {
+    if ($command -is [pscustomobject] -and $command -isnot [string]) {
         foreach ($property in $command.PSObject.Properties) { if (Test-ShellMemoryWrite $property.Value) { return $true } }
         return $false
     }
@@ -590,8 +580,61 @@ function Test-ShellMemoryWrite($command) {
     }
     foreach ($segment in $segments) {
         $words = @($segment | Where-Object { -not $_.Operator } | ForEach-Object { $_.Value })
+        while ($words.Count) {
+            $executable = ($words[0] -split '[/\\]')[-1].ToLowerInvariant() -replace '\.(?:exe|cmd|ps1)$', ''
+            if ($words[0] -eq '{' -or $words[0] -cmatch '^[A-Za-z_][A-Za-z0-9_]*=') {
+                $words = @($words | Select-Object -Skip 1)
+                continue
+            }
+            if ($executable -eq 'cmd') {
+                $index = 0
+                while ($index -lt $words.Count -and $words[$index] -inotmatch '^/[ck]$') { $index++ }
+                $words = @($words | Select-Object -Skip ($index + 1) | ForEach-Object { $_ -creplace '\^(.)', '$1' })
+                if ($words.Count -eq 1) {
+                    if (Test-ShellMemoryWrite $words[0]) { return $true }
+                    $words = @()
+                }
+                continue
+            }
+            if ($executable -eq 'start-process') {
+                $path = 0; $argsIndex = -1
+                for ($index=1; $index -lt $words.Count; $index++) {
+                    if ($words[$index] -ieq '-FilePath') { $path = $index }
+                    if ($words[$index] -ieq '-ArgumentList') { $argsIndex = $index }
+                }
+                if ($argsIndex -lt 0) { $words = @($words | Select-Object -Skip ($path + 1)) }
+                else {
+                    $words = @($words | Select-Object -Skip ($path + 1) -First 1) + @(
+                        $words | Select-Object -Skip ($argsIndex + 1) -First 1 | ForEach-Object {
+                            Get-BashTokens $_ | Where-Object { -not $_.Operator } | ForEach-Object { $_.Value }
+                        })
+                }
+                continue
+            }
+            $options = @{
+                'env'=@('-u','--unset','-C','--chdir'); 'command'=@(); 'exec'=@('-a')
+                'sudo'=@('-u','--user','-g','--group','-h','--host','-p','--prompt','-C','--close-from','-D','--chdir')
+                'npx'=@('-p','--package','--userconfig','--cache')
+                'timeout'=@('-s','--signal','-k','--kill-after')
+            }
+            if (-not $options.ContainsKey($executable)) { break }
+            $index = 1
+            while ($index -lt $words.Count -and $words[$index].StartsWith('-')) {
+                $option = $words[$index]
+                if ($executable -eq 'env' -and $option -cin @('-S','--split-string') -and $index + 1 -lt $words.Count) {
+                    $words = @($words | Select-Object -First $index) + @(
+                        Get-BashTokens $words[$index + 1] | Where-Object { -not $_.Operator } | ForEach-Object { $_.Value }
+                    ) + @($words | Select-Object -Skip ($index + 2))
+                    continue
+                }
+                if ($executable -eq 'command' -and $option -cin @('-v','-V')) { $index = $words.Count; break }
+                if ($option -cin $options[$executable]) { $index += 2 } else { $index++ }
+                if ($option -eq '--') { break }
+            }
+            if ($executable -eq 'timeout') { $index++ } # The duration precedes the launched command.
+            $words = @($words | Select-Object -Skip $index)
+        }
         if (-not $words.Count) { continue }
-        $executable = ($words[0] -split '[/\\]')[-1].ToLowerInvariant() -replace '\.(?:exe|cmd|ps1)$', ''
         if ($executable -match '^(?:bash|sh|pwsh|powershell|python(?:[23](?:\.\d+)?)?|node)$') {
             for ($index=1; $index -lt $words.Count; $index++) {
                 if ($words[$index] -iin @('-c','--command','-Command','-e','--eval') -or
@@ -602,7 +645,7 @@ function Test-ShellMemoryWrite($command) {
             }
             continue
         }
-        if ($executable -notin @('curl','irm','invoke-restmethod','rsrs')) { continue }
+        if ($executable -notin @('curl','irm','invoke-restmethod','iwr','invoke-webrequest','rsrs')) { continue }
         # A recognized client with shell expansion cannot be classified literally.
         foreach ($token in $segment) { if ($token.Dynamic) { return $true } }
         if ($executable -eq 'rsrs') {
@@ -616,6 +659,7 @@ function Test-ShellMemoryWrite($command) {
         for ($i=0; $i -le $words.Count; $i++) {
             $word = '--next'
             if ($i -lt $words.Count) { $word = $words[$i] }
+            $methodOption = $word.Split('=',2)[0] -iin @('--request','-Me','-Met','-Meth','-Metho','-Method','-CM','-CustomMethod')
             $shortMethod = [regex]::Match($word, '^-[sSkLfvi]*X(.*)$')
             $shortBody = [regex]::Match($word, '^-[sSkLfvi]*[dFT](.*)$')
             if ($word -ceq '--next' -or $word -cmatch '^-[sSkLfvi:]*:[sSkLfvi:]*$') {
@@ -632,17 +676,17 @@ function Test-ShellMemoryWrite($command) {
                 }
                 $method = $null; $hasBody = $false; $get = $false; $head = $false
                 $start = $i + 1
-            } elseif ($word -iin @('--request','-Method') -or ($shortMethod.Success -and -not $shortMethod.Groups[1].Value)) {
+            } elseif (($methodOption -and -not $word.Contains('=')) -or ($shortMethod.Success -and -not $shortMethod.Groups[1].Value)) {
                 $i++
                 $method = 'UNKNOWN'
                 if ($i -lt $words.Count) { $method = $words[$i].ToUpperInvariant() }
-            } elseif ($word -imatch '^(?:--request|-Method)=') {
+            } elseif ($methodOption) {
                 $method = $word.Split('=',2)[1].ToUpperInvariant()
             } elseif ($shortMethod.Success) {
                 $method = $shortMethod.Groups[1].Value.ToUpperInvariant()
             } elseif ($word -ceq '--get' -or $word -cmatch '^-[sSkLfvi]*G$') { $get = $true }
             elseif ($word -ceq '--head' -or $word -cmatch '^-[sSkLfvi]*I$') { $head = $true }
-            elseif ($word -imatch '^(?:--data|--json|--form|--upload-file|-Body)' -or $shortBody.Success) {
+            elseif ($word -imatch '^(?:--data|--json|--form|--upload-file|-Body|-InFile|-Form)' -or $shortBody.Success) {
                 $hasBody = $true
                 if (($shortBody.Success -and -not $shortBody.Groups[1].Value) -or (-not $shortBody.Success -and -not $word.Contains('='))) { $i++ }
             } elseif ($word -iin @('--header','--output','--user','--write-out','--user-agent','--referer','--url') -or $word -cmatch '^-[sSkLfvi]*[HowuAe]$') { $i++ }
