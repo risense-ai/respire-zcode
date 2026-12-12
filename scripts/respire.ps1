@@ -593,6 +593,7 @@ function Test-ShellMemoryWrite($command) {
     }
     foreach ($segment in $segments) {
         $words = @($segment | Where-Object { -not $_.Operator } | ForEach-Object { $_.Value })
+        $hadXargs = $false
         while ($words.Count) {
             $executable = ($words[0] -split '[/\\]')[-1].ToLowerInvariant() -replace '\.(?:exe|cmd|ps1)$', ''
             if ($words[0] -eq '{' -or $words[0] -cmatch '^[A-Za-z_][A-Za-z0-9_]*=') {
@@ -617,10 +618,12 @@ function Test-ShellMemoryWrite($command) {
                 }
                 if ($argsIndex -lt 0) { $words = @($words | Select-Object -Skip ($path + 1)) }
                 else {
-                    $words = @($words | Select-Object -Skip ($path + 1) -First 1) + @(
-                        $words | Select-Object -Skip ($argsIndex + 1) -First 1 | ForEach-Object {
-                            Get-BashTokens $_ | Where-Object { -not $_.Operator } | ForEach-Object { $_.Value }
-                        })
+                    try {
+                        $words = @($words | Select-Object -Skip ($path + 1) -First 1) + @(
+                            $words | Select-Object -Skip ($argsIndex + 1) -First 1 | ForEach-Object {
+                                Get-BashTokens $_ | Where-Object { -not $_.Operator } | ForEach-Object { $_.Value }
+                            })
+                    } catch { return $true }
                 }
                 continue
             }
@@ -629,15 +632,19 @@ function Test-ShellMemoryWrite($command) {
                 'sudo'=@('-u','--user','-g','--group','-h','--host','-p','--prompt','-C','--close-from','-D','--chdir')
                 'npx'=@('-p','--package','--userconfig','--cache')
                 'timeout'=@('-s','--signal','-k','--kill-after')
+                'xargs'=@('-I','-i','-l','-n','-L','-P','-R','-S','-J','-d','-E','-s','-a','--replace','--max-args','--max-lines','--max-procs','--delimiter','--eof','--max-chars','--arg-file','--process-slot-var')
             }
             if (-not $options.ContainsKey($executable)) { break }
+            if ($executable -eq 'xargs') { $hadXargs = $true }
             $index = 1
             while ($index -lt $words.Count -and $words[$index].StartsWith('-')) {
                 $option = $words[$index]
                 if ($executable -eq 'env' -and $option -cin @('-S','--split-string') -and $index + 1 -lt $words.Count) {
-                    $words = @($words | Select-Object -First $index) + @(
-                        Get-BashTokens $words[$index + 1] | Where-Object { -not $_.Operator } | ForEach-Object { $_.Value }
-                    ) + @($words | Select-Object -Skip ($index + 2))
+                    try {
+                        $words = @($words | Select-Object -First $index) + @(
+                            Get-BashTokens $words[$index + 1] | Where-Object { -not $_.Operator } | ForEach-Object { $_.Value }
+                        ) + @($words | Select-Object -Skip ($index + 2))
+                    } catch { return $true }
                     continue
                 }
                 if ($executable -eq 'command' -and $option -cin @('-v','-V')) { $index = $words.Count; break }
@@ -648,10 +655,21 @@ function Test-ShellMemoryWrite($command) {
             $words = @($words | Select-Object -Skip $index)
         }
         if (-not $words.Count) { continue }
+        $joinedWords = $words -join ' '
+        $hasTargetHint = $joinedWords -imatch '/v1/memories|\b15169\b|RSRS_|localhost|127\.0\.0\.1|\[::1\]'
+        $hasMutationFlag = $joinedWords -imatch '\b(?:POST|PUT|PATCH|DELETE)\b|--(?:data|json|form|upload|post)|-(?:body|infile|form)\b|-[sSkLfvi]*[dFT]|-[sSkLfvi]*X\s*(?!GET|HEAD|OPTIONS)'
+        $dynamicUrlToken = $false
+        $prevVal = ''
+        foreach ($tok in $segment) {
+            if ($tok.Dynamic -and ((-not $tok.Value.StartsWith('-')) -or $tok.Value.StartsWith('--url=')) -and
+                    ($prevVal.ToLowerInvariant() -notin @('-h','--header','-o','--output','-u','--user','-a','--user-agent','-e','--referer'))) {
+                $dynamicUrlToken = $true
+                break
+            }
+            $prevVal = $tok.Value
+        }
         $dynamicRequest = ($segment | Where-Object { $_.Dynamic }) -and (
-            $executable -in @('rsrs','curl','wget','http','httpie','irm','iwr',
-                              'invoke-restmethod','invoke-webrequest','nc','ncat','netcat','socat','telnet') -or
-            ($words -join ' ') -imatch '/v1/memories|\b15169\b|RSRS_')
+            $executable -eq 'rsrs' -or $hasTargetHint -or ($hasMutationFlag -and $dynamicUrlToken))
         if ($executable -match '^(?:bash|sh|pwsh|powershell|python(?:[23](?:\.\d+)?)?|node)$') {
             $inline = $false
             for ($index=1; $index -lt $words.Count; $index++) {
@@ -663,8 +681,11 @@ function Test-ShellMemoryWrite($command) {
                         if ($executable -in @('bash','sh')) {
                             if (Test-ShellMemoryWrite $payload) { return $true }
                         } else {
-                            foreach ($token in $segment) { if ($token.Dynamic) { return $true } }
-                            if (Test-InlineMemoryWrite $payload) { return $true }
+                            $payloadDynamic = ($payload.Trim() -cmatch '^(?:\$[A-Za-z_][A-Za-z0-9_]*|\$\{[^}]+\}|\$\(.*\)|`.*`)$') -or (
+                                ($payload -match '[$`]') -and (
+                                    ($payload -imatch '/v1/memories|\b15169\b|RSRS_') -or
+                                    ($payload -imatch '\b(?:curl|wget|irm|iwr|invoke-restmethod|invoke-webrequest|urlopen|requests|httpx|fetch)\b')))
+                            if ($payloadDynamic -or (Test-InlineMemoryWrite $payload)) { return $true }
                         }
                     }
                     break
@@ -672,12 +693,16 @@ function Test-ShellMemoryWrite($command) {
             }
             if (-not $inline) {
                 if ($dynamicRequest) { return $true }
-                if (Test-InlineMemoryWrite ($words -join ' ') -httpIntent $false) { return $true }
+                if (Test-InlineMemoryWrite $joinedWords -httpIntent $false) { return $true }
             }
             continue
         }
         if ($executable -in @('echo','printf','grep','rg','cat','git')) { continue }
         if ($dynamicRequest) { return $true }
+        if ($hadXargs -and ($executable -in @('curl','wget','http','httpie','irm','iwr','invoke-restmethod','invoke-webrequest')) -and
+                ($command -imatch '/v1/memories|\b15169\b') -and $hasMutationFlag) {
+            return $true
+        }
         if ($executable -in @('nc','ncat','netcat','telnet','socat','openssl')) {
             if (Test-InlineMemoryWrite $command) { return $true }
         }
@@ -688,14 +713,14 @@ function Test-ShellMemoryWrite($command) {
             continue
         }
         if ($executable -notin @('curl','irm','invoke-restmethod','iwr','invoke-webrequest')) {
-            if (Test-InlineMemoryWrite ($words -join ' ') -httpIntent $false) { return $true }
+            if (Test-InlineMemoryWrite $joinedWords -httpIntent $false) { return $true }
             continue
         }
         $method = $null; $hasBody = $false; $get = $false; $head = $false
         $start = 0
         for ($i=0; $i -le $words.Count; $i++) {
             $word = '--next'
-            if ($i -lt $words.Count) { $word = $words[$i] }
+            if ($i -lt $words.Count) { $word = $words[$i] -ireplace '^(-(?:me|met|meth|metho|method|cm|custommethod|body|infile|form)):(.+)$', '$1=$2' }
             $methodOption = $word.Split('=',2)[0] -iin @('--request','-Me','-Met','-Meth','-Metho','-Method','-CM','-CustomMethod')
             $shortMethod = [regex]::Match($word, '^-[sSkLfvi]*X(.*)$')
             $shortBody = [regex]::Match($word, '^-[sSkLfvi]*[dFT](.*)$')

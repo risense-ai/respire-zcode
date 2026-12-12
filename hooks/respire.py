@@ -562,6 +562,13 @@ def _inline_memory_write(payload: str, *, http_intent=True) -> bool:
     return bool(target and intent)
 
 
+def _safe_bash_tokens(command: str):
+    try:
+        return _bash_tokens(command)
+    except ValueError:
+        return None
+
+
 def _shell_memory_write(command) -> bool:
     """Inspect literal shell tokens only; never evaluate a command to classify it."""
     if isinstance(command, dict):
@@ -585,6 +592,7 @@ def _shell_memory_write(command) -> bool:
             segment.append(token)
     for segment in segments:
         words = [value for value, _, operator in segment if not operator]
+        had_xargs = False
         while words:
             executable = re.split(r"[/\\]", words[0])[-1].lower()
             executable = re.sub(r"\.(?:exe|cmd|ps1)$", "", executable)
@@ -605,22 +613,35 @@ def _shell_memory_write(command) -> bool:
                 if args is None:
                     words = words[path + 1:]
                 else:
-                    words = words[path + 1:path + 2] + [value for word in words[args + 1:args + 2]
-                             for value, _, operator in _bash_tokens(word) if not operator]
+                    nested = []
+                    for word in words[args + 1:args + 2]:
+                        parsed_nested = _safe_bash_tokens(word)
+                        if parsed_nested is None:
+                            return True
+                        nested.extend(value for value, _, operator in parsed_nested if not operator)
+                    words = words[path + 1:path + 2] + nested
                 continue
             options = {
                 "env": ("-u", "--unset", "-C", "--chdir"), "command": (), "exec": ("-a",),
                 "sudo": ("-u", "--user", "-g", "--group", "-h", "--host", "-p", "--prompt", "-C", "--close-from", "-D", "--chdir"),
                 "npx": ("-p", "--package", "--userconfig", "--cache"),
                 "timeout": ("-s", "--signal", "-k", "--kill-after"),
+                "xargs": ("-I", "-i", "-l", "-n", "-L", "-P", "-R", "-S", "-J", "-d", "-E", "-s", "-a",
+                          "--replace", "--max-args", "--max-lines", "--max-procs", "--delimiter", "--eof",
+                          "--max-chars", "--arg-file", "--process-slot-var"),
             }
             if executable not in options:
                 break
+            if executable == "xargs":
+                had_xargs = True
             index = 1
             while index < len(words) and words[index].startswith("-"):
                 option = words[index]
                 if executable == "env" and option in ("-S", "--split-string") and index + 1 < len(words):
-                    words = words[:index] + [value for value, _, operator in _bash_tokens(words[index + 1])
+                    parsed_nested = _safe_bash_tokens(words[index + 1])
+                    if parsed_nested is None:
+                        return True
+                    words = words[:index] + [value for value, _, operator in parsed_nested
                                             if not operator] + words[index + 2:]
                     continue
                 if executable == "command" and option in ("-v", "-V"):
@@ -634,19 +655,33 @@ def _shell_memory_write(command) -> bool:
             words = words[index:]
         if not words:
             continue
+        has_target_hint = bool(re.search(r"/v1/memories|\b15169\b|RSRS_|localhost|127\.0\.0\.1|\[::1\]", " ".join(words), re.I))
+        has_mutation_flag = bool(re.search(
+            r"\b(?:POST|PUT|PATCH|DELETE)\b|--(?:data|json|form|upload|post)|-(?:body|infile|form)\b|-[sSkLfvi]*[dFT]|-[sSkLfvi]*X\s*(?!GET|HEAD|OPTIONS)",
+            " ".join(words), re.I))
+        dynamic_url_token = any(
+            dynamic and (not value.startswith("-") or value.startswith("--url="))
+            and prev.lower() not in ("-h", "--header", "-o", "--output", "-u", "--user", "-a", "--user-agent", "-e", "--referer")
+            for (prev, _, _), (value, dynamic, _) in zip([("", False, False)] + segment[:-1], segment))
         dynamic_request = any(dynamic for _, dynamic, _ in segment) and (
-            executable in ("rsrs", "curl", "wget", "http", "httpie", "irm", "iwr",
-                           "invoke-restmethod", "invoke-webrequest", "nc", "ncat", "netcat", "socat", "telnet")
-            or re.search(r"/v1/memories|\b15169\b|RSRS_", " ".join(words), re.I))
+            executable == "rsrs" or has_target_hint or (has_mutation_flag and dynamic_url_token))
         if re.fullmatch(r"bash|sh|pwsh|powershell|python(?:[23](?:\.\d+)?)?|node", executable):
             for index, word in enumerate(words[1:], 1):
                 if (word.lower() in ("-c", "--command", "-command", "-e", "--eval")
                         or executable in ("bash", "sh") and re.fullmatch(r"-[a-zA-Z]*c", word)):
                     if index + 1 < len(words):
                         payload = words[index + 1]
-                        if (_shell_memory_write(payload) if executable in ("bash", "sh")
-                                else any(dynamic for _, dynamic, _ in segment) or _inline_memory_write(payload)):
-                            return True
+                        if executable in ("bash", "sh"):
+                            if _shell_memory_write(payload):
+                                return True
+                        else:
+                            payload_dynamic = bool(
+                                re.fullmatch(r"\$[A-Za-z_][A-Za-z0-9_]*|\$\{[^}]+\}|\$\(.*\)|`.*`", payload.strip())
+                                or (re.search(r"[$`]", payload) and (
+                                    re.search(r"/v1/memories|\b15169\b|RSRS_", payload, re.I)
+                                    or re.search(r"\b(?:curl|wget|irm|iwr|invoke-restmethod|invoke-webrequest|urlopen|requests|httpx|fetch)\b", payload, re.I))))
+                            if payload_dynamic or _inline_memory_write(payload):
+                                return True
                     break
             else:
                 if dynamic_request or _inline_memory_write(" ".join(words), http_intent=False):
@@ -655,6 +690,9 @@ def _shell_memory_write(command) -> bool:
         if executable in ("echo", "printf", "grep", "rg", "cat", "git"):
             continue
         if dynamic_request:
+            return True
+        if (had_xargs and executable in ("curl", "wget", "http", "httpie", "irm", "iwr", "invoke-restmethod", "invoke-webrequest")
+                and re.search(r"/v1/memories|\b15169\b", command, re.I) and has_mutation_flag):
             return True
         if executable in ("nc", "ncat", "netcat", "telnet", "socat", "openssl"):
             if _inline_memory_write(command):
@@ -672,6 +710,7 @@ def _shell_memory_write(command) -> bool:
         start = i = 0
         while i <= len(words):
             word = words[i] if i < len(words) else "--next"
+            word = re.sub(r"^(-(?:me|met|meth|metho|method|cm|custommethod|body|infile|form)):(.+)$", r"\1=\2", word, flags=re.I)
             lower = word.lower()
             method_option = lower.split("=", 1)[0] in (
                 "--request", "-me", "-met", "-meth", "-metho", "-method", "-cm", "-custommethod")
@@ -823,10 +862,15 @@ def main() -> None:
             out = ""
     except Exception as e:
         out = ""
-        if event == "PreToolUse" and (_is_mcp_memory_write(data.get("tool_name")) or (
-                str(data.get("tool_name") or "").lower() in ("bash", "shell", "powershell")
-                and _shell_memory_write(data.get("tool_input")))):
-            out = _guard_deny("Respire could not safely classify this tool input; keep the write pending.")
+        if event == "PreToolUse":
+            try:
+                is_write = _is_mcp_memory_write(data.get("tool_name")) or (
+                    str(data.get("tool_name") or "").lower() in ("bash", "shell", "powershell")
+                    and _shell_memory_write(data.get("tool_input")))
+            except Exception:
+                is_write = True
+            if is_write:
+                out = _guard_deny("Respire could not safely classify this tool input; keep the write pending.")
         try:
             log_event(DEFAULTS, event or "unknown", "fatal", f"{type(e).__name__}: {e}")
         except Exception:
