@@ -511,6 +511,8 @@ function Get-BashTokens([string]$command) {
         $ch = [string]$command[$i]
         if ($quote -eq "'") {
             if ($ch -eq "'") { $quote = '' } else { [void]$word.Append($ch) }
+        } elseif ($ch -eq '\' -and -not $quote -and ($word.ToString() + $ch) -match '^(?:[A-Za-z]:|\.{1,2}\\)') {
+            [void]$word.Append($ch); $started = $true
         } elseif ($ch -eq '\') {
             if ($i + 1 -ge $command.Length) { throw 'unfinished escape' }
             $next = [string]$command[$i + 1]
@@ -552,6 +554,17 @@ function Get-BashTokens([string]$command) {
     if ($quote) { throw 'unfinished quote' }
     if ($started) { $tokens.Add([pscustomobject]@{ Value=$word.ToString(); Dynamic=$dynamic; Operator=$false }) }
     return $tokens.ToArray()
+}
+
+function Test-InlineMemoryWrite([string]$payload, [bool]$httpIntent = $true) {
+    $target = $payload -imatch '/v1/memories|\bRSRS_RPC_(?:PORT|URL)\b|https?://(?:localhost|127\.0\.0\.1|\[::1\])|\b15169\b'
+    $intent = $payload -imatch '\b(?:POST|PUT|PATCH|DELETE)\b|--(?:data|json|form|upload|post)|-(?:body|infile|form)\b|-[dFTX]'
+    if ($httpIntent) {
+        $intent = $intent -or $payload -imatch '\b(?:requests?|urlopen|fetch|send(?:all)?|connect|curl|wget|iwr|irm|invoke-(?:restmethod|webrequest))\b|\bhttps?(?:\s|\.)'
+    } else {
+        $intent = $intent -or $payload -match '(?:^|\s)\w[\w.\[\]-]*(?::=|=(?!=))'
+    }
+    return ($target -and $intent)
 }
 
 function Test-ShellMemoryWrite($command) {
@@ -636,22 +649,40 @@ function Test-ShellMemoryWrite($command) {
         }
         if (-not $words.Count) { continue }
         if ($executable -match '^(?:bash|sh|pwsh|powershell|python(?:[23](?:\.\d+)?)?|node)$') {
+            $inline = $false
             for ($index=1; $index -lt $words.Count; $index++) {
                 if ($words[$index] -iin @('-c','--command','-Command','-e','--eval') -or
                         ($executable -in @('bash','sh') -and $words[$index] -cmatch '^-[a-zA-Z]*c$')) {
-                    if ($index + 1 -lt $words.Count -and (Test-ShellMemoryWrite $words[$index + 1])) { return $true }
+                    $inline = $true
+                    if ($index + 1 -lt $words.Count) {
+                        $payload = $words[$index + 1]
+                        if ($executable -in @('bash','sh')) {
+                            if (Test-ShellMemoryWrite $payload) { return $true }
+                        } else {
+                            foreach ($token in $segment) { if ($token.Dynamic) { return $true } }
+                            if (Test-InlineMemoryWrite $payload) { return $true }
+                        }
+                    }
                     break
                 }
             }
+            if (-not $inline) {
+                foreach ($token in $segment) { if ($token.Dynamic) { return $true } }
+                if (Test-InlineMemoryWrite ($words -join ' ') -httpIntent $false) { return $true }
+            }
             continue
         }
-        if ($executable -notin @('curl','irm','invoke-restmethod','iwr','invoke-webrequest','rsrs')) { continue }
-        # A recognized client with shell expansion cannot be classified literally.
+        if ($executable -in @('echo','printf','grep','rg','cat','git')) { continue }
+        # Shell expansion prevents literal classification of a possible request.
         foreach ($token in $segment) { if ($token.Dynamic) { return $true } }
         if ($executable -eq 'rsrs') {
             foreach ($value in $words | Select-Object -Skip 1) {
                 if ($value -iin @('remember','update','attach','extract','forget','restore','merge')) { return $true }
             }
+            continue
+        }
+        if ($executable -notin @('curl','irm','invoke-restmethod','iwr','invoke-webrequest')) {
+            if (Test-InlineMemoryWrite ($words -join ' ') -httpIntent $false) { return $true }
             continue
         }
         $method = $null; $hasBody = $false; $get = $false; $head = $false

@@ -500,6 +500,9 @@ def _bash_tokens(command: str) -> list:
                 quote = ""
             else:
                 word.append(char)
+        elif char == "\\" and not quote and re.match(r"^(?:[A-Za-z]:|\.{1,2}\\)", "".join(word) + char):
+            word.append(char)
+            started = True
         elif char == "\\":
             if i + 1 >= len(command):
                 raise ValueError("unfinished escape")
@@ -547,6 +550,16 @@ def _bash_tokens(command: str) -> list:
     if started:
         tokens.append(("".join(word), dynamic, False))
     return tokens
+
+
+def _inline_memory_write(payload: str, *, http_intent=True) -> bool:
+    target = re.search(r"/v1/memories|\bRSRS_RPC_(?:PORT|URL)\b|https?://(?:localhost|127\.0\.0\.1|\[::1\])|\b15169\b", payload, re.I)
+    intent = re.search(r"\b(?:POST|PUT|PATCH|DELETE)\b|--(?:data|json|form|upload|post)|-(?:body|infile|form)\b|-[dFTX]", payload, re.I)
+    if http_intent:
+        intent = intent or re.search(r"\b(?:requests?|urlopen|fetch|send(?:all)?|connect|curl|wget|iwr|irm|invoke-(?:restmethod|webrequest))\b|\bhttps?(?:\s|\.)", payload, re.I)
+    else:
+        intent = intent or re.search(r"(?:^|\s)\w[\w.\[\]-]*(?::=|=(?!=))", payload)
+    return bool(target and intent)
 
 
 def _shell_memory_write(command) -> bool:
@@ -625,18 +638,28 @@ def _shell_memory_write(command) -> bool:
             for index, word in enumerate(words[1:], 1):
                 if (word.lower() in ("-c", "--command", "-command", "-e", "--eval")
                         or executable in ("bash", "sh") and re.fullmatch(r"-[a-zA-Z]*c", word)):
-                    if index + 1 < len(words) and _shell_memory_write(words[index + 1]):
-                        return True
+                    if index + 1 < len(words):
+                        payload = words[index + 1]
+                        if (_shell_memory_write(payload) if executable in ("bash", "sh")
+                                else any(dynamic for _, dynamic, _ in segment) or _inline_memory_write(payload)):
+                            return True
                     break
+            else:
+                if any(dynamic for _, dynamic, _ in segment) or _inline_memory_write(" ".join(words), http_intent=False):
+                    return True
             continue
-        if executable not in ("curl", "irm", "invoke-restmethod", "iwr", "invoke-webrequest", "rsrs"):
+        if executable in ("echo", "printf", "grep", "rg", "cat", "git"):
             continue
-        # A recognized client with shell expansion cannot be classified literally.
+        # Shell expansion prevents literal classification of a possible request.
         if any(dynamic for _, dynamic, _ in segment):
             return True
         if executable == "rsrs":
             if any(value.lower() in ("remember", "update", "attach", "extract", "forget", "restore", "merge")
                    for value in words[1:]):
+                return True
+            continue
+        if executable not in ("curl", "irm", "invoke-restmethod", "iwr", "invoke-webrequest"):
+            if _inline_memory_write(" ".join(words), http_intent=False):
                 return True
             continue
         method, has_body, get, head = None, False, False, False

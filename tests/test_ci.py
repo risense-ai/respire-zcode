@@ -108,7 +108,7 @@ class RuntimeHookCases:
         else:
             launcher = ("import sys,runpy; sys.path.insert(0,sys.argv[1]); "
                         "sys.addaudithook(lambda event,args: (_ for _ in ()).throw(SystemExit(91)) "
-                        "if event=='subprocess.Popen' else None); "
+                        "if event in ('subprocess.Popen','os.system','os.posix_spawn','os.exec','os.spawn') else None); "
                         "sys.argv=[sys.argv[2],sys.argv[3]]; runpy.run_path(sys.argv[0],run_name='__main__')")
             argv = [sys.executable, '-B', '-c', launcher, str(ROOT / 'hooks'), str(hook_path or ROOT / 'hooks/respire.py'), event]
         result = subprocess.run(argv, input=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
@@ -322,6 +322,82 @@ class RuntimeHookCases:
         for command in ('command -v curl', 'sudo echo "curl -XPOST http://localhost/v1/memories"',
                         'env MODE=fixture echo "rsrs remember fact"'):
             self.assertEqual(self.call(event='PreToolUse', guard_command=command), '', command)
+        self.assertEqual(self.requests, [])
+
+    def test_shell_inline_code_is_not_retokenized_as_shell(self):
+        cases = (
+            ('python -c \'import requests; requests.post("http://localhost/v1/memories", json={"content":"fact"})\'', True),
+            ('python3 -c \'import urllib.request; urllib.request.urlopen("http://localhost/v1/memories", data=b"{}")\'', True),
+            ('node -e \'fetch("http://localhost/v1/memories", {method:"POST", body:JSON.stringify({content:"fact"})})\'', True),
+            ('node --eval \'require("http").request("http://127.0.0.1:15169", {method:"DELETE"}).end()\'', True),
+            ('python -c \'import socket; socket.create_connection(("127.0.0.1", 15169)).sendall(b"POST /v1/" + b"memories HTTP/1.1")\'', True),
+            ('python -c \'requests.post("http://remote:" + os.environ["RSRS_RPC_PORT"] + "/v1/" + "memories")\'', True),
+            ('pwsh -Command \'$u="http://localhost/v1/memories"; Invoke-RestMethod -Uri $u -Method Post\'', True),
+            ('powershell -Command \'Invoke-WebRequest -Uri "http://localhost/v1/memories" -Method Delete\'', True),
+            ('python -c "$CODE"', True),
+            ('python -c \'print("http://localhost/v1/memories")\'', False),
+            ('node -e \'console.log("/v1/memories")\'', False),
+            ('python -c \'requests.post("https://example.com/unrelated")\'', False),
+            ('bash -c \'curl -XGET http://localhost/v1/memories\'', False),
+            ('cmd /c "curl -XGET http://localhost/v1/memories"', False),
+        )
+        for command, denied in cases:
+            with self.subTest(command=command):
+                out = self.call(event='PreToolUse', guard_command=command)
+                if denied:
+                    self.assertEqual(json.loads(out)['hookSpecificOutput']['permissionDecision'], 'deny')
+                else:
+                    self.assertEqual(out, '')
+        self.assertEqual(self.requests, [])
+
+    def test_shell_unlisted_clients_and_readonly_commands(self):
+        denied = (
+            'wget --method=POST --body-data={} http://localhost/v1/memories',
+            'wget --post-data={} http://localhost/v1/memories',
+            'http POST http://localhost/v1/memories content=fact',
+            'http http://localhost/v1/memories content=fact',
+            'httpie http://localhost/v1/memories content:=123',
+            'httpie DELETE http://localhost/v1/memories/abc',
+            'nc localhost 15169 POST /v1/memories',
+            'iex "Invoke-RestMethod -Method Post http://localhost/v1/memories"',
+            'iex "Invoke-RestMethod -Body {} http://localhost/v1/memories"',
+            'python writer.py --method POST http://localhost/v1/memories',
+            'custom-client -XPOST http://localhost/v1/memories',
+        )
+        dynamic = tuple(f'{client} "$URL/v1/memories"' for client in
+                        ('wget', 'http', 'httpie', 'nc', 'iex', 'python', 'custom-client'))
+        allowed = (
+            'grep /v1/memories README.md',
+            'rg "POST /v1/memories" "$FILE"',
+            'cat /v1/memories',
+            'git grep "POST /v1/memories"',
+            'git show "$REV" -- hooks/respire.py',
+            'wget http://localhost/v1/memories',
+            'wget --method=GET http://localhost/v1/memories',
+            'http GET http://localhost/v1/memories',
+            'httpie HEAD http://localhost/v1/memories',
+            'http http://localhost/v1/memories query==fact',
+            'wget https://example.com/unrelated',
+        )
+        for command in denied + dynamic + allowed:
+            with self.subTest(command=command):
+                out = self.call(event='PreToolUse', guard_command=command, guard_tool='Shell')
+                if command in allowed:
+                    self.assertEqual(out, '')
+                else:
+                    self.assertEqual(json.loads(out)['hookSpecificOutput']['permissionDecision'], 'deny')
+        self.assertEqual(self.requests, [])
+
+    def test_shell_windows_executable_paths_preserve_backslashes(self):
+        for path in (r'C:\Windows\System32\curl.exe', r'.\curl.exe'):
+            for method in ('POST', 'GET'):
+                command = f'{path} -X{method} http://localhost/v1/memories'
+                with self.subTest(command=command):
+                    out = self.call(event='PreToolUse', guard_command=command, guard_tool='PowerShell')
+                    if method == 'POST':
+                        self.assertEqual(json.loads(out)['hookSpecificOutput']['permissionDecision'], 'deny')
+                    else:
+                        self.assertEqual(out, '')
         self.assertEqual(self.requests, [])
 
     def test_shell_audit_parameter_and_escape_regressions(self):
@@ -542,11 +618,16 @@ class RuntimeHookCases:
 class CredentialGuard(RuntimeHookCases, unittest.TestCase):
     def test_subprocess_audit_hook_escapes_exception_handlers(self):
         fixture = self.case / 'subprocess_probe.py'
-        fixture.write_text('import subprocess, sys\ntry:\n'
-                           '    subprocess.run([sys.executable, "-c", "pass"])\n'
-                           'except Exception:\n    pass\n', encoding='utf-8')
-        with self.assertRaisesRegex(AssertionError, '91 != 0'):
-            self.call(hook_path=fixture)
+        probes = ['subprocess.run([sys.executable, "-c", "pass"])'] + [
+            f'sys.audit({event!r})' for event in ('os.system', 'os.posix_spawn', 'os.exec', 'os.spawn')]
+        for probe in probes:
+            with self.subTest(probe=probe):
+                fixture.write_text('import subprocess, sys\ntry:\n'
+                                   f'    {probe}\nexcept Exception:\n    pass\n', encoding='utf-8')
+                with self.assertRaisesRegex(AssertionError, '91 != 0'):
+                    self.call(hook_path=fixture)
+        fixture.write_text('import socket\nsocket.socket().close()\n', encoding='utf-8')
+        self.assertEqual(self.call(hook_path=fixture), '')
 
     def test_prompt_registration_failure_invalidates_old_state(self):
         from unittest.mock import patch
