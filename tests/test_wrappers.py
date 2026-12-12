@@ -40,6 +40,40 @@ class TestRespirePs1(RuntimeHookCases, unittest.TestCase):
         self.assertEqual(result.stdout.decode().strip(), 'http://127.0.0.1:15169')
         self.assertEqual(self.requests, [])
 
+    def test_runtime_health_and_recall_share_deadline(self):
+        command = (
+            "$ErrorActionPreference='Stop'; $tokens=$null; $parseErrors=$null; "
+            "$ast=[System.Management.Automation.Language.Parser]::ParseFile('"
+            + str(ROOT / 'scripts/respire.ps1').replace("'", "''")
+            + "', [ref]$tokens, [ref]$parseErrors); "
+            "$ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] "
+            "-and $n.Name -in @('Connect-Runtime','Assert-RuntimeHealth','Test-RuntimeUnreachable',"
+            "'Test-RuntimeTimeout','Invoke-Runtime','Invoke-RuntimeHttp')},$true) "
+            "| ForEach-Object { . ([scriptblock]::Create($_.Extent.Text)) }; "
+            "$HOOK_BUDGET=18; $HOOK_TIMER=[pscustomobject]@{Elapsed=[pscustomobject]@{TotalSeconds=0}}; "
+            "$T_RECALL=14; $T_PROBE=3; $script:timeouts=@(); "
+            "function Invoke-RestMethod { param($Uri,$TimeoutSec) "
+            "$script:timeouts+= $TimeoutSec; $HOOK_TIMER.Elapsed.TotalSeconds=5; "
+            "return [pscustomobject]@{status='ready';instance_id='fixture-instance';capabilities=@()} }; "
+            "$runtime=@{}; $null=Invoke-Runtime $runtime 'POST' '/v1/memories/recall' @{query='fixture'}; "
+            "if (($script:timeouts -join ',') -ne '3,13') { throw 'deadline was not shared' }; "
+            "$HOOK_TIMER.Elapsed.TotalSeconds=18; $expired=$false; "
+            "try { $null=Invoke-Runtime $runtime 'POST' '/v1/memories/recall' @{} } "
+            "catch [TimeoutException] { $expired=$true }; "
+            "if (-not $expired -or $script:timeouts.Count -ne 2) { throw 'expired budget sent HTTP' }; "
+            "$runtime=@{}; $script:probes=0; "
+            "function Invoke-RuntimeHttp { $script:probes++; "
+            "throw [Net.WebException]::new('fixture timeout',[Net.WebExceptionStatus]::Timeout) }; "
+            "$timedOut=$false; try { Connect-Runtime $runtime } catch { "
+            "if (-not (Test-RuntimeTimeout $_)) { throw }; $timedOut=$true }; "
+            "if (-not $timedOut -or $script:probes -ne 1) { throw 'timeout triggered another probe' }; "
+            "'deadline checks passed'")
+        result = subprocess.run([self.runner, '-NoProfile', '-NonInteractive', '-Command', command],
+                                capture_output=True, env=self.env, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.decode().strip(), 'deadline checks passed')
+        self.assertEqual(self.requests, [])
+
     def test_powershell_syntax_and_windows_encoding(self):
         script = ROOT / 'scripts/respire.ps1'
         if os.name == 'nt':

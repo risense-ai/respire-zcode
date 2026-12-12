@@ -92,7 +92,7 @@ class RuntimeHookCases:
         self.config.write_text('{}', encoding='utf-8')
 
     def call(self, prompt='', event='UserPromptSubmit', active=False, every=1, session='s1',
-             extra_env=None, guard_command=None, guard_tool='Bash', tool_input=None, config=None):
+             extra_env=None, guard_command=None, guard_tool='Bash', tool_input=None, config=None, hook_path=None):
         cfg = {'session_rules':True, 'store_nudge_every':every}
         cfg.update(config or {})
         self.config.write_text(json.dumps(cfg), encoding='utf-8')
@@ -104,13 +104,13 @@ class RuntimeHookCases:
         env = dict(self.env, **(extra_env or {}))
         if self.runner:
             argv = [self.runner, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-                    '-File', str(ROOT / 'scripts/respire.ps1'), event]
+                    '-File', str(hook_path or ROOT / 'scripts/respire.ps1'), event]
         else:
             launcher = ("import sys,runpy; sys.path.insert(0,sys.argv[1]); "
                         "sys.addaudithook(lambda event,args: (_ for _ in ()).throw(AssertionError('subprocess forbidden')) "
                         "if event=='subprocess.Popen' else None); "
                         "sys.argv=[sys.argv[2],sys.argv[3]]; runpy.run_path(sys.argv[0],run_name='__main__')")
-            argv = [sys.executable, '-B', '-c', launcher, str(ROOT / 'hooks'), str(ROOT / 'hooks/respire.py'), event]
+            argv = [sys.executable, '-B', '-c', launcher, str(ROOT / 'hooks'), str(hook_path or ROOT / 'hooks/respire.py'), event]
         result = subprocess.run(argv, input=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
                                 capture_output=True, env=env, cwd=self.case, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', 'replace'))
@@ -208,11 +208,15 @@ class RuntimeHookCases:
         self.assertIn('Memory: 1 found', self.call('unreachable discovery fixture'))
 
     def test_invalid_endpoint_identity_health_and_http_never_fall_back(self):
-        for metadata in ({'url':'http://example.invalid'}, {'url':f'http://127.0.0.1:{self.port}', 'instance_id':'wrong'}):
-            self.endpoint.write_text(json.dumps(metadata), encoding='utf-8')
-            before = len(self.requests)
-            self.assertIn('Memory: unavailable', self.call('invalid discovery fixture'))
-            self.assertLessEqual(len(self.requests)-before, 1)
+        self.endpoint.write_text(json.dumps({'url':'http://example.invalid'}), encoding='utf-8')
+        before = len(self.requests)
+        self.assertIn('Memory: unavailable', self.call('invalid URL discovery fixture'))
+        self.assertEqual(len(self.requests)-before, 0)
+        self.endpoint.write_text(json.dumps({'url':f'http://127.0.0.1:{self.port}',
+                                             'instance_id':'wrong'}), encoding='utf-8')
+        before = len(self.requests)
+        self.assertIn('Memory: unavailable', self.call('wrong instance discovery fixture'))
+        self.assertEqual(len(self.requests)-before, 1)
         self.endpoint.write_text('{invalid json', encoding='utf-8')
         before = len(self.requests)
         self.assertIn('Memory: unavailable', self.call('invalid json discovery'))
@@ -258,6 +262,11 @@ class RuntimeHookCases:
                 'Invoke-RestMethod -Method Post -Uri "http://localhost/v1/memories" -Body "{}"',
                 'irm -Method=Delete http://localhost/v1/memories/abc',
                 'bash -c \'curl -XPOST http://localhost/v1/memories\'',
+                'sh -c \'curl -XPOST http://localhost/v1/memories\'',
+                'bash -lc \'curl -XPOST http://localhost/v1/memories\'',
+                'pwsh -Command \'curl -XPOST http://localhost/v1/memories\'',
+                'python -c \'curl -XPOST http://localhost/v1/memories\'',
+                'node --eval \'curl -XPOST http://localhost/v1/memories\'',
             ]
             for command in commands:
                 out = json.loads(self.call(event='PreToolUse', guard_command=command, guard_tool=tool))
@@ -310,6 +319,34 @@ class RuntimeHookCases:
             self.assertEqual(out['hookSpecificOutput']['permissionDecision'], 'deny')
         self.assertEqual(self.requests, [])
 
+    def test_shell_dynamic_client_tokens_fail_closed(self):
+        for command in (
+                'curl -XPOST "$URL"',
+                'curl -XPOST "${BASE}/v1/memories"',
+                'curl -XPOST http://localhost/v1/memories/recall -H "$HEADER"',
+                'irm -Method Post $URL',
+                'Invoke-RestMethod -Uri "$URL" -Method Post',
+                'rsrs $ACTION fact',
+                'echo harmless; curl -XPOST "$URL"',
+                "bash -c 'curl -XPOST \"$URL\"'"):
+            with self.subTest(command=command):
+                out = json.loads(self.call(event='PreToolUse', guard_command=command))
+                self.assertEqual(out['hookSpecificOutput']['permissionDecision'], 'deny')
+        self.assertEqual(self.requests, [])
+
+    def test_shell_quoted_messages_are_not_interpreter_payloads(self):
+        for command in (
+                'git commit -m "curl -XPOST http://localhost/v1/memories"',
+                'git commit -m "rsrs remember fact"',
+                'echo "curl -XPOST http://localhost/v1/memories"',
+                "echo 'rsrs remember $FACT'",
+                'echo "$URL"; curl http://localhost/v1/memories',
+                "curl 'http://localhost/$literal'",
+                'git -c advice.statusHints=false commit -m "curl -XPOST $URL"'):
+            with self.subTest(command=command):
+                self.assertEqual(self.call(event='PreToolUse', guard_command=command), '')
+        self.assertEqual(self.requests, [])
+
     def test_shell_reads_and_unrelated_tools_pass(self):
         for command in ('echo harmless', 'curl http://localhost/v1/memories',
                         'curl -G -d query=fact http://localhost/v1/memories',
@@ -322,6 +359,36 @@ class RuntimeHookCases:
             self.assertEqual(self.call(event='PreToolUse', guard_command=command, guard_tool='Shell'), '', command)
         self.assertEqual(self.call(event='PreToolUse', guard_command='curl -XPOST http://localhost/v1/memories', guard_tool='Read'), '')
         self.assertEqual(self.call(event='PreToolUse', guard_tool='memory_recall'), '')
+        self.assertEqual(self.requests, [])
+
+    def test_fatal_guard_only_denies_write_looking_commands(self):
+        if self.runner:
+            source = ROOT / 'scripts/respire.ps1'
+            old, new = '$cfg = ConvertFrom-HookConfig', "throw 'fixture fatal'"
+            encoding = 'utf-8-sig'
+        else:
+            source = ROOT / 'hooks/respire.py'
+            old, new = 'cfg = load_config()', "raise RuntimeError('fixture fatal')"
+            encoding = 'utf-8'
+        fixture = self.case / source.name
+        script = source.read_text(encoding=encoding)
+        self.assertEqual(script.count(old), 1)
+        fixture.write_text(script.replace(old, new), encoding=encoding)
+        for tool, command, denied in (
+                ('Bash', 'echo harmless', False),
+                ('Shell', 'git commit -m "curl -XPOST http://localhost/v1/memories"', False),
+                ('PowerShell', 'irm -Method Get http://localhost/v1/memories', False),
+                ('Bash', 'curl -XPOST "$URL"', True),
+                ('Shell', 'curl -XPOST http://localhost/v1/memories', True),
+                ('PowerShell', 'irm -Method Delete http://localhost/v1/memories/abc', True),
+                ('memory_restore', '', True),
+                ('Read', 'curl -XPOST http://localhost/v1/memories', False)):
+            with self.subTest(tool=tool, command=command):
+                out = self.call(event='PreToolUse', guard_tool=tool, guard_command=command, hook_path=fixture)
+                if denied:
+                    self.assertEqual(json.loads(out)['hookSpecificOutput']['permissionDecision'], 'deny')
+                else:
+                    self.assertEqual(out, '')
         self.assertEqual(self.requests, [])
 
     def test_disabled_and_unknown_events_have_zero_requests(self):
@@ -365,6 +432,17 @@ class RuntimeHookCases:
         self.assertEqual(json.loads(self.call(event='Stop'))['decision'], 'block')
         self.assertEqual([(r[0], r[1]) for r in self.requests], [('GET','/v1/health')])
 
+    def test_legacy_store_receipt_does_not_suppress_stop(self):
+        self.call('/nomem legacy receipt fixture')
+        base = Path(self.env['RESPITE_TURN_STATE'])
+        state_path = next(base.glob('st_*.json'))
+        state = json.loads(state_path.read_text(encoding='utf-8'))
+        state.update(store_ts=state['prompt_ts'], store_req_ts=state['prompt_ts'])
+        state_path.write_text(json.dumps(state), encoding='utf-8')
+        self.assertEqual(json.loads(self.call(event='Stop'))['decision'], 'block')
+        self.assertEqual(self.call(event='Stop'), '')
+        self.assertTrue(all(r[:2] == ('GET','/v1/health') for r in self.requests))
+
     def test_internal_prompt_does_not_rearm_latch(self):
         self.call('/nomem first request')
         self.call(event='Stop')
@@ -373,82 +451,40 @@ class RuntimeHookCases:
 
 
 class CredentialGuard(RuntimeHookCases, unittest.TestCase):
-    def test_prompt_registration_failure_invalidates_old_receipt(self):
-        # 第四轮①：旧请求已存（同代新鲜凭证）→ 持事务锁令新 prompt 状态更新失败
-        # → 释放锁 → 新请求 Stop 不得凭旧记录免催（gen 标记已推进，旧凭证立即失效）
-        import importlib.util as iu4, time as _t
-        from pathlib import Path as P4
-        import os as os4
-        spec = iu4.spec_from_file_location('rh5', P4(self.env['TEST_HOOK']))
-        mod = iu4.module_from_spec(spec); spec.loader.exec_module(mod)
-        base = P4(self.env['RESPITE_TURN_STATE'])
-        old = os4.environ.get('RESPITE_TURN_STATE')
-        try:
-            os4.environ['RESPITE_TURN_STATE'] = str(base)
-            base.mkdir(parents=True, exist_ok=True)
+    def test_prompt_registration_failure_invalidates_old_state(self):
+        from unittest.mock import patch
+        import respire as mod
+        with patch.dict(os.environ, {'RESPITE_TURN_STATE':self.env['RESPITE_TURN_STATE']}):
             sid = 'failreg'
             gen1 = mod.mark_prompt(sid)
-            mod.mark_store(sid, gen1)
-            self.assertTrue(mod.turn_stored(sid))   # 0.1.16：同代新鲜凭证可归属 → 免催
+            self.assertTrue(mod._map_update(sid, {'store_req_ts':gen1}))
             lock = mod._map_lock(sid, wait_s=0.05)
             self.assertIsNotNone(lock)
             try:
                 gen2 = mod.mark_prompt(sid)
                 self.assertGreater(gen2, gen1)
-                self.assertFalse(mod.turn_stored(sid))  # 标记已推进：旧凭证失效
+                self.assertEqual(mod._read_gen_marker(sid), gen2)
+                self.assertFalse(Path(mod._state_path(sid)).exists())
             finally:
                 mod._release_lock(lock)
-            self.assertFalse(mod.turn_stored(sid))
-            mod.mark_store(sid, gen2)
-            # 登记带当前 gen（marker 真值来源）→ 与当前代一致 → 免催；状态 prompt_ts 陈旧无关
-            self.assertTrue(mod.turn_stored(sid))
-            # 恢复路径：锁已释放，下一请求 gen3 正常登记+写入
             gen3 = mod.mark_prompt(sid)
-            mod.mark_store(sid, gen3)
-            self.assertTrue(mod.turn_stored(sid))
-        finally:
-            if old is not None:
-                os4.environ['RESPITE_TURN_STATE'] = old
+            self.assertEqual(mod._map_load(sid), {'prompt_ts':gen3})
 
-    def test_common_write_failure_poisons_old_receipt(self):
-        # 第五轮残余（复审点名顺序）：播种旧成功凭证 → 普通 marker/state/POISON 三写均失败
-        # 期间调用 mark_prompt → 恢复写能力但不再调用 mark_prompt、不手动写 POISON
-        # → 当前请求 Stop 不得凭旧记录免催 → 正常登记后免催恢复。
-        # 关键：失效靠 _invalidate_state 的 unlink（不需要磁盘空间）——三写全失败仍生效。
-        import importlib.util as iu6
-        from pathlib import Path as P6
-        import os as os6, tempfile as tf6, shutil as sh6
-        spec = iu6.spec_from_file_location('rh7', P6(self.env['TEST_HOOK']))
-        mod = iu6.module_from_spec(spec); spec.loader.exec_module(mod)
-        base = P6(tf6.mkdtemp(prefix='zcode-r5b-'))
-        self.addCleanup(sh6.rmtree, base, True)
-        old = os6.environ.get('RESPITE_TURN_STATE')
-        os6.environ['RESPITE_TURN_STATE'] = str(base)
-        try:
+    def test_common_write_failure_invalidates_old_state(self):
+        from unittest.mock import patch
+        import respire as mod
+        with patch.dict(os.environ, {'RESPITE_TURN_STATE':self.env['RESPITE_TURN_STATE']}):
             sid = 'poison'
             gen1 = mod.mark_prompt(sid)
-            mod.mark_store(sid, gen1)
-            self.assertTrue(mod.turn_stored(sid))       # 0.1.16：同代新鲜凭证可归属 → 免催
-            state_p = P6(mod._state_path(sid))
-            self.assertTrue(state_p.exists())
-            # 三写全部失败（同一磁盘故障）：marker/POISON/state 均返回 False
-            orig_w, orig_u = mod._write_gen_marker, mod._map_update
-            mod._write_gen_marker = lambda s2, g2: False
-            mod._map_update = lambda s2, p2: False
-            mod.mark_prompt(sid)                        # 真实调用：unlink 删旧状态（未被 mock）
-            mod._write_gen_marker = orig_w             # 恢复写能力
-            mod._map_update = orig_u
-            # 不再调用 mark_prompt、不手动写 POISON——当前请求 Stop：
-            self.assertFalse(state_p.exists())          # 旧状态文件已物理删除
-            self.assertFalse(mod.turn_stored(sid))     # 状态已 unlink、无凭证可归属 → 不免催（宁催勿漏）
-            gen3 = mod.mark_prompt(sid)                 # 恢复路径（下一请求）
-            mod.mark_store(sid, gen3)
-            self.assertTrue(mod.turn_stored(sid))      # 0.1.16：恢复后同代凭证 → 免催
-        finally:
-            if old is not None:
-                os6.environ['RESPITE_TURN_STATE'] = old
-            else:
-                os6.environ.pop('RESPITE_TURN_STATE', None)
+            self.assertTrue(mod._map_update(sid, {'store_req_ts':gen1}))
+            state_path = Path(mod._state_path(sid))
+            self.assertTrue(state_path.exists())
+            with patch.object(mod, '_write_gen_marker', return_value=False), \
+                    patch.object(mod, '_map_update', return_value=False):
+                mod.mark_prompt(sid)
+            self.assertFalse(state_path.exists())
+            gen3 = mod.mark_prompt(sid)
+            self.assertEqual(mod._map_load(sid), {'prompt_ts':gen3})
 
     def test_lock_ownership_no_steal_no_wrong_release(self):
         # 第四轮②：活持有者暂停期间第二进程不得抢锁；释放只删自己的锁（token 校验）
@@ -480,68 +516,35 @@ class CredentialGuard(RuntimeHookCases, unittest.TestCase):
                 os5.environ['RESPITE_TURN_STATE'] = old
 
     def test_stale_request_receipt_does_not_suppress_new_request(self):
-        # 第三轮复核①：同会话 R1 写暂停 → R2 prompt → R1 完成——R1 凭证带旧 gen，不免催 R2
-        import importlib.util as iu2
-        from pathlib import Path as P2
-        spec = iu2.spec_from_file_location('rh3', P2(self.env['TEST_HOOK']))
-        mod = iu2.module_from_spec(spec); spec.loader.exec_module(mod)
-        base = P2(self.env['RESPITE_TURN_STATE'])
-        import os as os2
-        old = os2.environ.get('RESPITE_TURN_STATE')
-        try:
-            os2.environ['RESPITE_TURN_STATE'] = str(base)
-            base.mkdir(parents=True, exist_ok=True)
+        from unittest.mock import patch
+        import respire as mod
+        with patch.dict(os.environ, {'RESPITE_TURN_STATE':self.env['RESPITE_TURN_STATE']}):
             sid = 'genbind'
-            gen1 = mod.mark_prompt(sid)          # R1 请求开始
-            # R1 的 remember 「暂停」——期间 R2 到来：
-            gen2 = mod.mark_prompt(sid)          # R2 真实新请求（prompt_ts 推进）
+            gen1 = mod.mark_prompt(sid)
+            gen2 = mod.mark_prompt(sid)
             self.assertGreater(gen2, gen1)
-            mod.mark_store(sid, gen1)            # R1 的写此刻才完成
-            self.assertFalse(mod.turn_stored(sid))  # 免催已取消：任何磁盘凭证都不免催（复核⑥）
-        finally:
-            if old is not None:
-                os2.environ['RESPITE_TURN_STATE'] = old
+            self.assertTrue(mod._map_update(sid, {'store_req_ts':gen1}))
+            self.assertEqual(json.loads(self.call(event='Stop', session=sid))['decision'], 'block')
 
     def test_same_session_rmw_is_transactional(self):
-        import time as _t
-        # 第三轮复核②：旧进程已读快照 → 新 prompt 提交 → 旧进程写回——事务锁保证新 prompt 不回滚
-        import importlib.util as iu2
-        from pathlib import Path as P2
-        spec = iu2.spec_from_file_location('rh4', P2(self.env['TEST_HOOK']))
-        mod = iu2.module_from_spec(spec); spec.loader.exec_module(mod)
-        base = P2(self.env['RESPITE_TURN_STATE'])
-        import os as os2, json as j2
-        old = os2.environ.get('RESPITE_TURN_STATE')
-        try:
-            os2.environ['RESPITE_TURN_STATE'] = str(base)
-            base.mkdir(parents=True, exist_ok=True)
+        from unittest.mock import patch
+        import respire as mod
+        with patch.dict(os.environ, {'RESPITE_TURN_STATE':self.env['RESPITE_TURN_STATE']}):
             sid = 'rmtx'
-            mod.mark_prompt(sid)
-            sp = P2(mod._state_path(sid))
-            stale = j2.loads(sp.read_text(encoding='utf-8'))   # 旧进程读到旧快照
-            gen2 = mod.mark_prompt(sid)                         # 新 prompt 提交（prompt_ts 前进）
-            self.assertFalse(mod.turn_stored(sid))              # 新代未写：不免催
-            # 事务锁保证：本进程持锁读改写期间，另一持锁进程不可能交错写回
-            # （直接验证锁的互斥；外部无锁裸写不在插件控制面内）
-            self.assertTrue(mod._map_update(sid, {'store_ts': _t.time(), 'store_req_ts': gen2}))
-            self.assertTrue(mod.turn_stored(sid))               # 0.1.16：当前代凭证 → 免催
-            # 旧代凭证（gen1）完成后写回：store_req_ts 回到旧代 → 不免催新代（复审①交错）
-            self.assertTrue(mod._map_update(sid, {'store_ts': _t.time(), 'store_req_ts': stale.get('prompt_ts', 0)}))
-            self.assertFalse(mod.turn_stored(sid))
-            # 持锁期间另一进程的 _map_update 保守放弃（新鲜锁不抢、等待超窗返回 False）
+            gen1 = mod.mark_prompt(sid)
+            gen2 = mod.mark_prompt(sid)
+            self.assertGreater(gen2, gen1)
+            self.assertTrue(mod._map_update(sid, {'diagnostic':1}))
+            self.assertEqual(mod._map_load(sid), {'prompt_ts':gen2, 'diagnostic':1})
             lock = mod._map_lock(sid, wait_s=0.05)
             try:
                 self.assertIsNotNone(lock)
-                self.assertFalse(mod._map_update(sid, {'store_ts': 1.0, 'store_req_ts': stale.get('prompt_ts', 0)}))
+                self.assertFalse(mod._map_update(sid, {'diagnostic':2}))
+                self.assertEqual(mod._map_load(sid), {'prompt_ts':gen2, 'diagnostic':1})
             finally:
-                mod._release_lock(lock)  # token 所有权释放
-            # 解锁后正常更新可用（写入仅作诊断，不再免催）
-            gen_now = mod._map_load(sid).get('prompt_ts')
-            self.assertTrue(mod._map_update(sid, {'store_ts': _t.time(), 'store_req_ts': gen_now}))
-            self.assertTrue(mod.turn_stored(sid))  # 0.1.16：当前代凭证 → 免催
-        finally:
-            if old is not None:
-                os2.environ['RESPITE_TURN_STATE'] = old
+                mod._release_lock(lock)
+            self.assertTrue(mod._map_update(sid, {'diagnostic':3}))
+            self.assertEqual(mod._map_load(sid), {'prompt_ts':gen2, 'diagnostic':3})
 
     def test_stop_only_probes_health(self):
         for prompt in ('first fixture', 'second fixture'):
@@ -561,50 +564,23 @@ class CredentialGuard(RuntimeHookCases, unittest.TestCase):
         self.assertEqual(json.loads(self.call(event='Stop', session='A'))['decision'], 'block')
 
     def test_turn_state_is_per_session_no_shared_map(self):
-        # 复核2轮#1（屏障）：共享 turn_map 的跨进程 RMW 已从结构上消灭——每会话独立
-        # st_<sidkey>.json。旧交错 B-load(旧) → A-update(新) → B-write 不再可能：
-        # B 的任意写只落 B 自己的文件。断言 A 的状态文件在 B 任意写后逐字节不变、
-        # 共享 map 不再被创建、A 新 prompt 后旧 store 不再免催、A 新凭证不被 B 抹掉。
-        import importlib.util as iu
-        import time as _t
-        spec = iu.spec_from_file_location('rh_ps', self.env['TEST_HOOK'])
-        mod = iu.module_from_spec(spec); spec.loader.exec_module(mod)
-        base = Path(tempfile.mkdtemp(prefix='zcode-psstate-'))
-        self.addCleanup(shutil.rmtree, base, True)
-        old = os.environ.get('RESPITE_TURN_STATE')
-        os.environ['RESPITE_TURN_STATE'] = str(base)
-        try:
-            now = _t.time()
-            # A 旧轮：prompt_ts=now-100、store=now-50（同代凭证，仍新鲜）+ gen 标记同步
-            self.assertTrue(mod._map_update('A', {'prompt_ts': now - 100, 'store_ts': now - 50,
-                                                  'store_req_ts': now - 100}))
-            self.assertTrue(mod._write_gen_marker('A', now - 100))
-            self.assertTrue(mod.turn_stored('A'))   # 0.1.16：同代凭证可归属 → 免催
-            a_path = base / ('st_' + mod._sid_key('A') + '.json')
-            self.assertTrue(a_path.is_file())
+        from unittest.mock import patch
+        import respire as mod
+        base = Path(self.env['RESPITE_TURN_STATE'])
+        with patch.dict(os.environ, {'RESPITE_TURN_STATE':str(base)}):
+            mod.mark_prompt('A')
+            a_path = Path(mod._state_path('A'))
             raw_before = a_path.read_bytes()
-            # B 端任意写（含模拟「B 持旧快照后写回」：B 的写从不触碰 A 的文件）
             mod.mark_prompt('B')
-            mod.mark_store('B')
-            mod._map_update('B', {'prompt_ts': now - 999, 'store_ts': now - 999})
-            self.assertEqual(a_path.read_bytes(), raw_before)   # A 文件逐字节不变
-            self.assertFalse((base / 'turn_map.json').exists())  # 共享 map 已不存在
-            # A 新真实请求：旧代凭证不免催；B 的写不影响该判定
-            genA2 = mod.mark_prompt('A')
-            self.assertFalse(mod.turn_stored('A'))
-            mod.mark_store('B')
-            self.assertFalse(mod.turn_stored('A'))
-            # A 当前代写入凭证不被 B 更新抹掉（另一方向的反向覆盖也曾丢凭证致多余催存）
-            mod.mark_store('A', genA2)
-            self.assertTrue(mod.turn_stored('A'))   # 0.1.16：A 当前代凭证 → 免催
+            self.assertTrue(mod._map_update('B', {'diagnostic':1}))
+            self.assertEqual(a_path.read_bytes(), raw_before)
+            self.assertFalse((base / 'turn_map.json').exists())
+            gen_a2 = mod.mark_prompt('A')
+            self.assertEqual(mod._map_load('A'), {'prompt_ts':gen_a2})
+            raw_after = a_path.read_bytes()
             mod.mark_prompt('B')
-            mod.mark_store('B')
-            self.assertTrue(mod.turn_stored('A'))   # B 的写不触碰 A：免催判定不变
-        finally:
-            if old is not None:
-                os.environ['RESPITE_TURN_STATE'] = old
-            else:
-                os.environ.pop('RESPITE_TURN_STATE', None)
+            self.assertTrue(mod._map_update('B', {'diagnostic':2}))
+            self.assertEqual(a_path.read_bytes(), raw_after)
 
     def test_latch_survives_age_and_unwritable_state_fails_open(self):
         # 锁不设 TTL：25 小时前的锁仍然占用（只有新 prompt 重新武装）；状态目录不可写 → fail-open 放行
@@ -646,9 +622,10 @@ class CredentialGuard(RuntimeHookCases, unittest.TestCase):
         # ZC-05：宿主未带 stop_hook_active 时，同一请求也至多催一次；新请求重新武装
         self.call('ordinary input')
         self.assertEqual(json.loads(self.call(event='Stop'))['decision'], 'block')
-        before = self.recorded()
+        before = list(self.recorded())
         self.assertEqual(self.call(event='Stop'), '')
-        self.assertEqual(self.recorded(), before)
+        self.assertEqual(self.recorded()[:len(before)], before)
+        self.assertEqual([(r[0], r[1]) for r in self.recorded()[len(before):]], [('GET','/v1/health')])
         self.call('fresh request after wrap-up')
         self.assertEqual(json.loads(self.call(event='Stop'))['decision'], 'block')
 

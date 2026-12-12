@@ -332,8 +332,7 @@ def _poison_marker(session: str) -> bool:
 def _invalidate_state(session: str) -> None:
     """删除本会话状态文件——旧凭证失效的**可靠原语**：unlink 不需要磁盘空间、
     不受写故障（磁盘满/短暂写失败）影响。ENOENT=无文件可失效；其他错误忽略：
-    若因目录不可写失败，Stop 的 latch_claim（O_EXCL 创建）同样会失败而放行，
-    根本不会走到 turn_stored——不存在「unlink 失败但 Stop 仍读旧凭证」的路径。"""
+    若因目录不可写失败，Stop 的 latch_claim（O_EXCL 创建）同样会失败而放行。"""
     p = _state_path(session)
     if p:
         try:
@@ -356,27 +355,6 @@ def mark_prompt(session: str) -> float:
             _poison_marker(session)  # 状态与标记都未写成功：降级关闭免催
     latch_rearm(session)
     return gen
-
-
-def mark_store(session: str, gen: float = 0.0):
-    """本层「记：」成功回执（ok/warn + 有效 id）：登记 store_req_ts=本次写所属请求代。
-    只有 gen 与当前 prompt_ts 完全一致的凭证才算「本轮已存」——同会话旧请求（R1）的
-    remember 在新请求（R2）prompt 之后完成，凭证带 R1 的 gen，不会免催 R2。"""
-    _map_update(session, {"store_ts": time.time(), "store_req_ts": gen})
-
-
-def turn_stored(session: str) -> bool:
-    """免催凭证（0.1.16 恢复，可归属信号）：gen 标记是「当前请求」的真值来源，
-    PreToolUse 放行合规落库命令时以当前 gen 登记 store_req_ts（mark_store）。
-    仅当 store_req_ts 与当前 gen 完全一致才免催——旧请求凭证在新 prompt 后 gen
-    已换（mark_prompt unlink-first 物理删除状态文件），绝不误免催；标记缺失/
-    POISON/状态缺失一律 False。免催失败方向安全：登记失败 → 照常催存（宁催勿漏）。
-    信号来自本层 PreToolUse 的自有观察，Stop 仅探测健康状态，不查询记忆。"""
-    gen = _read_gen_marker(session)
-    if gen is None or gen == POISON:
-        return False
-    v = _map_load(session).get("store_req_ts")
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) == gen
 
 
 VISIBLE_HEAD = "【respire · visible hints】These display instructions apply only to this user turn; do not carry earlier notices into later turns. Only when the user has not requested strict JSON, a fixed format, or only-specified output, show the following English short labels on their own line in the first visible reply; never add a reply just to display status. When strict formatting is requested, omit all status labels including Used and unused:"
@@ -473,8 +451,6 @@ def on_stop(data: dict, cfg: dict, engine):
     审计整改后的免催/放行契约（ZC-01/ZC-04/ZC-05 + 复核整改）：
       - 每个真实请求至多 block 一次：每会话原子锁（O_EXCL）＋ 新 prompt 重新武装；
         无法落锁（状态不可写/并发落败）一律放行——绝不无锁 block
-      - 本请求已有合规落库命令放行（PreToolUse 登记、gen 归属一致）→ 免催（0.1.16）；
-        信号来自本层自有观察，Stop 不查询记忆；任何登记/读取失败都照常催存
       - 不再用全库最新写入时间做免催（无法归属会话；其他会话写入会误抑制）
       - 仅探测 Runtime 健康状态，不可用时静默放行，不消耗收尾锁"""
     if data.get("stop_hook_active") is True:
@@ -500,11 +476,6 @@ def on_stop(data: dict, cfg: dict, engine):
     except Exception:
         pass
     session = str(data.get("session_id") or "")
-    # 0.1.16 免催：本请求已有合规落库命令放行（PreToolUse 登记、gen 归属一致）→ 放行；
-    # 信号缺失或任何读失败都照常催存——免催失败方向安全，绝不凭旧记录免催
-    if turn_stored(session):
-        log_event(cfg, "stop", "stored_skip")
-        return ""
     try:
         engine.connect()
     except Exception:
@@ -513,8 +484,6 @@ def on_stop(data: dict, cfg: dict, engine):
     if not latch_claim(session):
         log_event(cfg, "stop", "once_latch_skip")
         return ""
-    # 复核整改：移除「全库最新写入时间晚于本轮 prompt 即免催」——引擎侧写入无法归属到
-    # 本会话/本请求（其他会话并行写入会误抑制）。免催只认可归属凭证：本层成功写回执。
     log_event(cfg, "stop", "nudge")
     return {"decision": "block", "reason": STORE_NUDGE}
 
@@ -592,25 +561,39 @@ def _shell_memory_write(command) -> bool:
         tokens = _bash_tokens(command)
     except ValueError:
         return bool(re.search(r"/v1/memories|\brsrs\b", command, re.I))
-    values = [value for value, _, _ in tokens]
-    # Legacy CLI writes are also refused; they cannot bypass the Runtime workflow.
-    if re.search(r"\brsrs(?:\.(?:exe|cmd|ps1))?\b", " ".join(values), re.I) and any(
-            value.lower() in ("remember", "update", "attach", "extract", "forget", "restore", "merge")
-            for value in values):
-        return True
-    for value in values:
-        if value != command and re.search(r"\s", value) and re.search(
-                r"\b(?:curl|irm|Invoke-RestMethod|rsrs)\b", value, re.I):
-            if _shell_memory_write(value):
-                return True
     segments, segment = [], []
-    for value, _, operator in tokens + [(";", False, True)]:
+    for token in tokens + [(";", False, True)]:
+        value, _, operator = token
         if operator and value in (";", "&&", "||", "|", "&", "\n"):
-            segments.append(segment)
+            if segment:
+                segments.append(segment)
             segment = []
         else:
-            segment.append(value)
-    for words in segments:
+            segment.append(token)
+    for segment in segments:
+        words = [value for value, _, operator in segment if not operator]
+        if not words:
+            continue
+        executable = re.split(r"[/\\]", words[0])[-1].lower()
+        executable = re.sub(r"\.(?:exe|cmd|ps1)$", "", executable)
+        if re.fullmatch(r"bash|sh|pwsh|powershell|python(?:[23](?:\.\d+)?)?|node", executable):
+            for index, word in enumerate(words[1:], 1):
+                if (word.lower() in ("-c", "--command", "-command", "-e", "--eval")
+                        or executable in ("bash", "sh") and re.fullmatch(r"-[a-zA-Z]*c", word)):
+                    if index + 1 < len(words) and _shell_memory_write(words[index + 1]):
+                        return True
+                    break
+            continue
+        if executable not in ("curl", "irm", "invoke-restmethod", "rsrs"):
+            continue
+        # A recognized client with shell expansion cannot be classified literally.
+        if any(dynamic for _, dynamic, _ in segment):
+            return True
+        if executable == "rsrs":
+            if any(value.lower() in ("remember", "update", "attach", "extract", "forget", "restore", "merge")
+                   for value in words[1:]):
+                return True
+            continue
         method, has_body, get, head = None, False, False, False
         start = i = 0
         while i <= len(words):
@@ -710,9 +693,6 @@ def on_prompt(data: dict, cfg: dict, engine) -> str:
     if len(prompt) < int(cfg["min_prompt_chars"]):
         log_event(cfg, "prompt", "too_short", prompt[:40])
         return visible_context("Memory: skipped")
-    if not engine:
-        log_event(cfg, "recall", "engine_missing", prompt[:40])
-        return visible_context("Memory: unavailable")
     query = SKILL_PREFIX.sub("", prompt).strip() or prompt  # 技能指认轮剥前缀，防技能名污染 query
     return do_recall(engine, query, cfg)
 
@@ -767,8 +747,9 @@ def main() -> None:
             out = ""
     except Exception as e:
         out = ""
-        if event == "PreToolUse" and (str(data.get("tool_name") or "").lower()
-                in ("bash", "shell", "powershell") or _is_mcp_memory_write(data.get("tool_name"))):
+        if event == "PreToolUse" and (_is_mcp_memory_write(data.get("tool_name")) or (
+                str(data.get("tool_name") or "").lower() in ("bash", "shell", "powershell")
+                and _shell_memory_write(data.get("tool_input")))):
             out = _guard_deny("Respire could not safely classify this tool input; keep the write pending.")
         try:
             log_event(DEFAULTS, event or "unknown", "fatal", f"{type(e).__name__}: {e}")

@@ -10,6 +10,8 @@ $VERSION = '0.1.17'
 
 # HTTP deadlines fit inside the host's 20-second hook window.
 $T_RECALL = 14; $T_PROBE = 3
+$HOOK_BUDGET = 18
+$HOOK_TIMER = [Diagnostics.Stopwatch]::StartNew()
 $LOG_MAX_BYTES = 256 * 1024
 if ($env:RESPITE_TEST_FAST -eq '1') { $T_RECALL = 2; $T_PROBE = 2 }
 
@@ -120,6 +122,9 @@ function ConvertFrom-HookConfig {
 }
 
 function Invoke-RuntimeHttp([hashtable]$runtime, [string]$url, [string]$path, [string]$method, $body, [int]$timeoutSec) {
+    $remaining = [int][Math]::Floor($HOOK_BUDGET - $HOOK_TIMER.Elapsed.TotalSeconds)
+    if ($remaining -lt 1) { throw [TimeoutException]::new('Runtime hook deadline exhausted') }
+    $timeoutSec = [Math]::Min($timeoutSec, $remaining)
     $headers = @{ Accept = 'application/json' }
     if ($runtime.Token) { $headers.Authorization = 'Bearer ' + $runtime.Token }
     $options = @{ Uri = $url + $path; Method = $method; Headers = $headers; TimeoutSec = $timeoutSec; MaximumRedirection = 0; ErrorAction = 'Stop' }
@@ -128,6 +133,16 @@ function Invoke-RuntimeHttp([hashtable]$runtime, [string]$url, [string]$path, [s
         $options.Body = [Text.Encoding]::UTF8.GetBytes(($body | ConvertTo-Json -Compress -Depth 20))
     }
     return Invoke-RestMethod @options
+}
+
+function Test-RuntimeTimeout($errorRecord) {
+    $exception = $errorRecord.Exception
+    while ($null -ne $exception) {
+        if (($exception -is [Net.WebException] -and $exception.Status -eq [Net.WebExceptionStatus]::Timeout) -or
+                $exception -is [TimeoutException] -or $exception -is [Threading.Tasks.TaskCanceledException]) { return $true }
+        $exception = $exception.InnerException
+    }
+    return $false
 }
 
 function Test-RuntimeUnreachable($errorRecord) {
@@ -170,7 +185,10 @@ function Connect-Runtime([hashtable]$runtime) {
         $url = $uri.GetLeftPart([UriPartial]::Authority)
         $reachable = $true
         try { $health = Invoke-RuntimeHttp $runtime $url '/v1/health' 'GET' $null $T_PROBE }
-        catch { if (-not (Test-RuntimeUnreachable $_)) { throw }; $reachable = $false }
+        catch {
+            if ((Test-RuntimeTimeout $_) -or -not (Test-RuntimeUnreachable $_)) { throw }
+            $reachable = $false
+        }
         if ($reachable) {
             Assert-RuntimeHealth $health
             if ($endpoint.instance_id -and $endpoint.instance_id -cne $health.instance_id) { throw 'Runtime endpoint identity mismatch' }
@@ -403,21 +421,7 @@ function Invoke-MarkPrompt([string]$session) {
     return $gen
 }
 
-function Invoke-MarkStore([string]$session, [double]$gen) {
-    [void](Update-StateMap $session @{ 'store_ts' = (Get-NowEpoch); 'store_req_ts' = $gen })
-}
-
-function Test-TurnStored([string]$session) {
-    # 0.1.16 免催凭证：gen 标记是「当前请求」真值来源；store_req_ts 与当前 gen 一致才免催。
-    # 标记缺失/POISON/状态缺失一律 $false——免催失败方向安全：宁催勿漏。
-    $gen = Read-GenMarker $session
-    if ($null -eq $gen -or [double]::IsInfinity($gen)) { return $false }
-    $st = Read-StateMap $session
-    if (-not $st -or -not $st.ContainsKey('store_req_ts')) { return $false }
-    try { return ([double]$st['store_req_ts'] -eq [double]$gen) } catch { return $false }
-}
-
-# ---------- 引擎编排（probe / recall / store / readback / verify） ----------
+# ---------- 引擎编排（probe / recall） ----------
 
 function Get-ProbeStatus([hashtable]$engine) {
     try {
@@ -576,23 +580,37 @@ function Test-ShellMemoryWrite($command) {
     if ($command -isnot [string]) { return $false }
     try { $tokens = @(Get-BashTokens $command) }
     catch { return ($command -imatch '/v1/memories|\brsrs\b') }
-    $values = @($tokens | ForEach-Object { $_.Value })
-    if (($values -join ' ') -imatch '\brsrs(?:\.(?:exe|cmd|ps1))?\b') {
-        foreach ($value in $values) { if ($value -iin @('remember','update','attach','extract','forget','restore','merge')) { return $true } }
-    }
-    foreach ($value in $values) {
-        if ($value -cne $command -and $value -match '\s' -and $value -imatch '\b(?:curl|irm|Invoke-RestMethod|rsrs)\b') {
-            if (Test-ShellMemoryWrite $value) { return $true }
-        }
-    }
     $segments = New-Object 'System.Collections.Generic.List[object]'
-    $segment = New-Object 'System.Collections.Generic.List[string]'
+    $segment = New-Object 'System.Collections.Generic.List[object]'
     foreach ($token in (@($tokens) + @([pscustomobject]@{Value=';';Operator=$true}))) {
         if ($token.Operator -and $token.Value -in @(';','&&','||','|','&',"`n")) {
-            $segments.Add($segment.ToArray()); $segment.Clear()
-        } else { $segment.Add($token.Value) }
+            if ($segment.Count) { $segments.Add($segment.ToArray()) }
+            $segment.Clear()
+        } else { $segment.Add($token) }
     }
-    foreach ($words in $segments) {
+    foreach ($segment in $segments) {
+        $words = @($segment | Where-Object { -not $_.Operator } | ForEach-Object { $_.Value })
+        if (-not $words.Count) { continue }
+        $executable = ($words[0] -split '[/\\]')[-1].ToLowerInvariant() -replace '\.(?:exe|cmd|ps1)$', ''
+        if ($executable -match '^(?:bash|sh|pwsh|powershell|python(?:[23](?:\.\d+)?)?|node)$') {
+            for ($index=1; $index -lt $words.Count; $index++) {
+                if ($words[$index] -iin @('-c','--command','-Command','-e','--eval') -or
+                        ($executable -in @('bash','sh') -and $words[$index] -cmatch '^-[a-zA-Z]*c$')) {
+                    if ($index + 1 -lt $words.Count -and (Test-ShellMemoryWrite $words[$index + 1])) { return $true }
+                    break
+                }
+            }
+            continue
+        }
+        if ($executable -notin @('curl','irm','invoke-restmethod','rsrs')) { continue }
+        # A recognized client with shell expansion cannot be classified literally.
+        foreach ($token in $segment) { if ($token.Dynamic) { return $true } }
+        if ($executable -eq 'rsrs') {
+            foreach ($value in $words | Select-Object -Skip 1) {
+                if ($value -iin @('remember','update','attach','extract','forget','restore','merge')) { return $true }
+            }
+            continue
+        }
         $method = $null; $hasBody = $false; $get = $false; $head = $false
         $start = 0
         for ($i=0; $i -le $words.Count; $i++) {
@@ -682,12 +700,6 @@ function Invoke-OnStop([hashtable]$data, [hashtable]$cfg, [hashtable]$engine) {
     } catch { }
     $session = ''
     try { if ($data['session_id']) { $session = [string]$data['session_id'] } } catch { }
-    # 0.1.16 免催：本请求已有合规落库命令放行（PreToolUse 登记、gen 归属一致）→ 放行；
-    # 信号缺失或任何读失败都照常催存——免催失败方向安全，绝不凭旧记录免催
-    if (Test-TurnStored $session) {
-        Write-HookLog $cfg 'stop' 'stored_skip'
-        return ''
-    }
     try { Connect-Runtime $engine } catch { return '' }
     if (-not (Test-LatchClaim $session)) {
         Write-HookLog $cfg 'stop' 'once_latch_skip'
@@ -743,10 +755,6 @@ function Invoke-OnPrompt([hashtable]$data, [hashtable]$cfg, [hashtable]$engine) 
         Write-HookLog $cfg 'prompt' 'too_short' $prompt
         return Get-VisibleContext 'Memory: skipped'
     }
-    if (-not $engine) {
-        Write-HookLog $cfg 'recall' 'engine_missing' $prompt
-        return Get-VisibleContext 'Memory: unavailable'
-    }
     $query = $RX_SKILL_PREFIX.Replace($prompt, '').Trim()
     if (-not $query) { $query = $prompt }   # 技能指认轮剥前缀，防技能名污染 query
     return Invoke-DoRecall $engine $query $cfg
@@ -754,10 +762,6 @@ function Invoke-OnPrompt([hashtable]$data, [hashtable]$cfg, [hashtable]$engine) 
 
 function Invoke-SessionStart([hashtable]$cfg, [hashtable]$engine) {
     if (-not $cfg['session_rules']) { return '' }
-    if (-not $engine) {
-        Write-HookLog $cfg 'session' 'engine_missing'
-        return $NO_RUNTIME
-    }
     $out = $RULES
     $logged = $null; $total = $null; $probeOk = $false
     $probe = Get-ProbeStatus $engine
@@ -832,7 +836,8 @@ try {
     } catch {
         $out = ''
         try {
-            if ($ev -eq 'PreToolUse' -and ((Test-McpMemoryWrite ([string]$data['tool_name'])) -or $data['tool_name'] -iin @('Bash','Shell','PowerShell'))) {
+            if ($ev -eq 'PreToolUse' -and ((Test-McpMemoryWrite ([string]$data['tool_name'])) -or
+                    ($data['tool_name'] -iin @('Bash','Shell','PowerShell') -and (Test-ShellMemoryWrite $data['tool_input'])))) {
                 $out = New-GuardDeny 'Respire could not safely classify this tool input; keep the write pending.'
             }
         } catch { }
