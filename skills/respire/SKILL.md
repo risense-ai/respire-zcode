@@ -1,6 +1,6 @@
 ---
 name: respire
-description: Local encrypted memory through Respire Runtime /v1. Automatic title recall, manual body inspection, reviewed remember/update/attach/extract/forget/restore, and one bounded wrap-up. Explicit memory prefixes remain pending; /nomem skips automatic recall.
+description: Local encrypted memory through Respire Runtime /v1. Automatic title recall, manual body inspection, reviewed remember/update/attach/extract/forget, with restore reported unsupported, and one bounded wrap-up. Explicit memory prefixes remain pending; /nomem skips automatic recall.
 ---
 
 # Respire memory playbook for ZCode

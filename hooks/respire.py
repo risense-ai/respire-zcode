@@ -655,22 +655,32 @@ def _shell_memory_write(command) -> bool:
             words = words[index:]
         if not words:
             continue
-        has_target_hint = bool(re.search(r"/v1/memories|\b15169\b|RSRS_", " ".join(words), re.I))
-        has_mutation_flag = bool(re.search(
-            r"\b(?:POST|PUT|PATCH|DELETE)\b|--(?:data|json|form|upload|post)|-(?:body|infile|form)\b|-[sSkLfvi]*[dFT]|-[sSkLfvi]*X\s*(?!GET|HEAD|OPTIONS)",
-            " ".join(words), re.I))
+        joined = " ".join(words)
+        has_target_hint = bool(re.search(r"/v1/memories|\b15169\b|RSRS_", joined, re.I))
+        has_mutation_flag = bool(
+            re.search(r"-[sSkLfvi]*[dFT]|-[sSkLfvi]*X\s*(?!GET|HEAD|OPTIONS)", joined)
+            or re.search(r"\b(?:POST|PUT|PATCH|DELETE)\b|--(?:data|json|form|upload|post)|-(?:body|infile|form)\b", joined, re.I))
         dynamic_url_token = any(
             dynamic and (not value.startswith("-") or value.startswith("--url="))
             and prev.lower() not in ("-h", "--header", "-o", "--output", "-u", "--user", "-a", "--user-agent", "-e", "--referer")
             for (prev, _, _), (value, dynamic, _) in zip([("", False, False)] + segment[:-1], segment))
+        rsrs_dynamic_write = executable == "rsrs" and len(words) > 1 and (
+            bool(re.search(r"[$`]", words[1]))
+            or words[1].lower() in ("remember", "update", "attach", "extract", "forget", "restore", "merge"))
+        inspected_http = executable in ("curl", "irm", "invoke-restmethod", "iwr", "invoke-webrequest")
         dynamic_request = any(dynamic for _, dynamic, _ in segment) and (
-            executable == "rsrs" or has_target_hint or (has_mutation_flag and dynamic_url_token))
+            rsrs_dynamic_write
+            or (has_target_hint and (has_mutation_flag or not inspected_http))
+            or (has_mutation_flag and dynamic_url_token))
         if re.fullmatch(r"bash|sh|pwsh|powershell|python(?:[23](?:\.\d+)?)?|node", executable):
+            if executable in ("pwsh", "powershell") and any(
+                    word.lower() in ("-encodedcommand", "-enc", "-ec") for word in words[1:]):
+                return True
             for index, word in enumerate(words[1:], 1):
                 if (word.lower() in ("-c", "--command", "-command", "-e", "--eval")
                         or executable in ("bash", "sh") and re.fullmatch(r"-[a-zA-Z]*c", word)):
                     if index + 1 < len(words):
-                        payload = words[index + 1]
+                        payload = " ".join(words[index + 1:]) if executable in ("pwsh", "powershell") else words[index + 1]
                         if executable in ("bash", "sh"):
                             if _shell_memory_write(payload):
                                 return True

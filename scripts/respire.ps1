@@ -655,7 +655,8 @@ function Test-ShellMemoryWrite($command) {
         if (-not $words.Count) { continue }
         $joinedWords = $words -join ' '
         $hasTargetHint = $joinedWords -imatch '/v1/memories|\b15169\b|RSRS_'
-        $hasMutationFlag = $joinedWords -imatch '\b(?:POST|PUT|PATCH|DELETE)\b|--(?:data|json|form|upload|post)|-(?:body|infile|form)\b|-[sSkLfvi]*[dFT]|-[sSkLfvi]*X\s*(?!GET|HEAD|OPTIONS)'
+        $hasMutationFlag = ($joinedWords -cmatch '-[sSkLfvi]*[dFT]|-[sSkLfvi]*X\s*(?!GET|HEAD|OPTIONS)') -or (
+            $joinedWords -imatch '\b(?:POST|PUT|PATCH|DELETE)\b|--(?:data|json|form|upload|post)|-(?:body|infile|form)\b')
         $dynamicUrlToken = $false
         $prevVal = ''
         foreach ($tok in $segment) {
@@ -666,16 +667,28 @@ function Test-ShellMemoryWrite($command) {
             }
             $prevVal = $tok.Value
         }
+        $rsrsDynamicWrite = ($executable -eq 'rsrs') -and ($words.Count -gt 1) -and (
+            ($words[1] -match '[$`]') -or ($words[1] -iin @('remember','update','attach','extract','forget','restore','merge')))
+        $inspectedHttp = $executable -in @('curl','irm','invoke-restmethod','iwr','invoke-webrequest')
         $dynamicRequest = ($segment | Where-Object { $_.Dynamic }) -and (
-            $executable -eq 'rsrs' -or $hasTargetHint -or ($hasMutationFlag -and $dynamicUrlToken))
+            $rsrsDynamicWrite -or ($hasTargetHint -and ($hasMutationFlag -or -not $inspectedHttp)) -or ($hasMutationFlag -and $dynamicUrlToken))
         if ($executable -match '^(?:bash|sh|pwsh|powershell|python(?:[23](?:\.\d+)?)?|node)$') {
+            if ($executable -in @('pwsh','powershell')) {
+                foreach ($w in $words | Select-Object -Skip 1) {
+                    if ($w -iin @('-encodedcommand','-enc','-ec')) { return $true }
+                }
+            }
             $inline = $false
             for ($index=1; $index -lt $words.Count; $index++) {
                 if ($words[$index] -iin @('-c','--command','-Command','-e','--eval') -or
                         ($executable -in @('bash','sh') -and $words[$index] -cmatch '^-[a-zA-Z]*c$')) {
                     $inline = $true
                     if ($index + 1 -lt $words.Count) {
-                        $payload = $words[$index + 1]
+                        if ($executable -in @('pwsh','powershell')) {
+                            $payload = ($words | Select-Object -Skip ($index + 1)) -join ' '
+                        } else {
+                            $payload = $words[$index + 1]
+                        }
                         if ($executable -in @('bash','sh')) {
                             if (Test-ShellMemoryWrite $payload) { return $true }
                         } else {

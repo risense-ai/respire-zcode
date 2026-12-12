@@ -504,7 +504,9 @@ class RuntimeHookCases:
                 'echo http://127.0.0.1:15169/v1/memories | xargs -I@ curl -XPOST @ -d \'{"content":"x"}\'',
                 'irm -Method:Delete http://localhost/v1/memories/abc',
                 'curl -XPOST http://localhost/v1/memories?x=/v1/memories/recall',
-                'curl -XPOST http://localhost/v1/memories#/v1/memories/recall'):
+                'curl -XPOST http://localhost/v1/memories#/v1/memories/recall',
+                'powershell -Command irm -Method Delete http://127.0.0.1:15169/v1/memories/abc',
+                'powershell -EncodedCommand ZQBjAGgAbwA='):
             with self.subTest(command=command):
                 out = json.loads(self.call(event='PreToolUse', guard_command=command))
                 self.assertEqual(out['hookSpecificOutput']['permissionDecision'], 'deny')
@@ -538,7 +540,10 @@ class RuntimeHookCases:
                         'curl -H "Authorization: Bearer $TOKEN" https://api.github.com',
                         'curl "http://localhost:3000/items?id=$ID"',
                         'python -c "import urllib.request; urllib.request.urlopen(\'http://127.0.0.1:15169/v1/health\')"',
-                        'nc -z 127.0.0.1 22'):
+                        'nc -z 127.0.0.1 22',
+                        'curl -s http://127.0.0.1:15169/v1/memories/$ID',
+                        'curl -f http://127.0.0.1:15169/v1/memories/$ID',
+                        'rsrs recall "$q"'):
             self.assertEqual(self.call(event='PreToolUse', guard_command=command, guard_tool='Shell'), '', command)
         self.assertEqual(self.call(event='PreToolUse', guard_command='curl -XPOST http://localhost/v1/memories', guard_tool='Read'), '')
         self.assertEqual(self.call(event='PreToolUse', guard_tool='memory_recall'), '')
