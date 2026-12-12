@@ -554,10 +554,10 @@ def _bash_tokens(command: str) -> list:
 
 def _inline_memory_write(payload: str, *, http_intent=True) -> bool:
     target = re.search(r"/v1/memories|\bRSRS_RPC_(?:PORT|URL)\b|https?://(?:localhost|127\.0\.0\.1|\[::1\])|\b15169\b", payload, re.I)
-    intent = re.search(r"\b(?:POST|PUT|PATCH|DELETE)\b|--(?:data|json|form|upload|post)|-(?:body|infile|form)\b|-[dFTX]", payload, re.I)
-    if http_intent:
-        intent = intent or re.search(r"\b(?:requests?|urlopen|fetch|send(?:all)?|connect|curl|wget|iwr|irm|invoke-(?:restmethod|webrequest)|nc|ncat|netcat|telnet|socat|openssl)\b|\bhttps?(?:\s|\.)", payload, re.I)
-    else:
+    intent = re.search(
+        r"\b(?:POST|PUT|PATCH|DELETE)\b|--(?:data|json|form|upload|post)|-(?:body|infile|form)\b|"
+        r"-[sSkLfvi]*[dFTX]|\b(?:data|json)\s*=|\bmethod\s*=\s*['\"]?(?:POST|PUT|PATCH|DELETE)|<\s*\S+", payload, re.I)
+    if not http_intent:
         intent = intent or re.search(r"(?:^|\s)\w[\w.\[\]-]*(?::=|=(?!=))", payload)
     return bool(target and intent)
 
@@ -655,7 +655,7 @@ def _shell_memory_write(command) -> bool:
             words = words[index:]
         if not words:
             continue
-        has_target_hint = bool(re.search(r"/v1/memories|\b15169\b|RSRS_|localhost|127\.0\.0\.1|\[::1\]", " ".join(words), re.I))
+        has_target_hint = bool(re.search(r"/v1/memories|\b15169\b|RSRS_", " ".join(words), re.I))
         has_mutation_flag = bool(re.search(
             r"\b(?:POST|PUT|PATCH|DELETE)\b|--(?:data|json|form|upload|post)|-(?:body|infile|form)\b|-[sSkLfvi]*[dFT]|-[sSkLfvi]*X\s*(?!GET|HEAD|OPTIONS)",
             " ".join(words), re.I))
@@ -721,7 +721,7 @@ def _shell_memory_write(command) -> bool:
                 method = method or ("HEAD" if head else "GET" if get or not has_body else "POST")
                 if routes and method not in ("GET", "HEAD", "OPTIONS"):
                     if method != "POST" or not all(re.search(
-                            r"/v1/memories/(?:recall|candidates)(?:[?#]|$)", route, re.I) for route in routes):
+                            r"/v1/memories/(?:recall|candidates)/?$", re.sub(r"[?#].*$", "", route), re.I) for route in routes):
                         return True
                 method, has_body, get, head = None, False, False, False
                 start = i + 1

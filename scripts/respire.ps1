@@ -558,10 +558,8 @@ function Get-BashTokens([string]$command) {
 
 function Test-InlineMemoryWrite([string]$payload, [bool]$httpIntent = $true) {
     $target = $payload -imatch '/v1/memories|\bRSRS_RPC_(?:PORT|URL)\b|https?://(?:localhost|127\.0\.0\.1|\[::1\])|\b15169\b'
-    $intent = $payload -imatch '\b(?:POST|PUT|PATCH|DELETE)\b|--(?:data|json|form|upload|post)|-(?:body|infile|form)\b|-[dFTX]'
-    if ($httpIntent) {
-        $intent = $intent -or $payload -imatch '\b(?:requests?|urlopen|fetch|send(?:all)?|connect|curl|wget|iwr|irm|invoke-(?:restmethod|webrequest)|nc|ncat|netcat|telnet|socat|openssl)\b|\bhttps?(?:\s|\.)'
-    } else {
+    $intent = $payload -imatch '\b(?:POST|PUT|PATCH|DELETE)\b|--(?:data|json|form|upload|post)|-(?:body|infile|form)\b|-[sSkLfvi]*[dFTX]|\b(?:data|json)\s*=|\bmethod\s*=\s*[''"]?(?:POST|PUT|PATCH|DELETE)|<\s*\S+'
+    if (-not $httpIntent) {
         $intent = $intent -or $payload -match '(?:^|\s)\w[\w.\[\]-]*(?::=|=(?!=))'
     }
     return ($target -and $intent)
@@ -656,7 +654,7 @@ function Test-ShellMemoryWrite($command) {
         }
         if (-not $words.Count) { continue }
         $joinedWords = $words -join ' '
-        $hasTargetHint = $joinedWords -imatch '/v1/memories|\b15169\b|RSRS_|localhost|127\.0\.0\.1|\[::1\]'
+        $hasTargetHint = $joinedWords -imatch '/v1/memories|\b15169\b|RSRS_'
         $hasMutationFlag = $joinedWords -imatch '\b(?:POST|PUT|PATCH|DELETE)\b|--(?:data|json|form|upload|post)|-(?:body|infile|form)\b|-[sSkLfvi]*[dFT]|-[sSkLfvi]*X\s*(?!GET|HEAD|OPTIONS)'
         $dynamicUrlToken = $false
         $prevVal = ''
@@ -733,7 +731,7 @@ function Test-ShellMemoryWrite($command) {
                 }
                 if ($routes.Count -gt 0 -and $method -notin @('GET','HEAD','OPTIONS')) {
                     $onlyReads = $true
-                    foreach ($route in $routes) { if ($route -inotmatch '/v1/memories/(?:recall|candidates)(?:[?#]|$)') { $onlyReads = $false } }
+                    foreach ($route in $routes) { if (($route -replace '[?#].*$', '') -inotmatch '/v1/memories/(?:recall|candidates)/?$') { $onlyReads = $false } }
                     if ($method -ne 'POST' -or -not $onlyReads) { return $true }
                 }
                 $method = $null; $hasBody = $false; $get = $false; $head = $false
