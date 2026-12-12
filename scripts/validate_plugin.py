@@ -5,7 +5,6 @@
 """
 import json
 import os
-import py_compile
 import re
 import sys
 
@@ -52,14 +51,17 @@ REQUIRED = [
     ".zcode-plugin/plugin.json",
     "hooks/hooks.json",
     "hooks/respire.py",
+    "hooks/respire_runtime.py",
     "hooks/respire.config.example.json",
     ".claude-plugin/marketplace.json",
     "skills/respire/SKILL.md",
     "tests/test_hooks.sh",
     "tests/test_wrappers.py",
     "scripts/package.sh",
+    "scripts/release.py",
     "scripts/respire.ps1",
     "README.md",
+    "README.zh-CN.md",
     "CHANGELOG.md",
     "LICENSE",
 ]
@@ -100,8 +102,15 @@ if hooks_cfg:
         fail(f"unexpected events: {sorted(set(events) - {'SessionStart', 'UserPromptSubmit', 'PreToolUse', 'Stop'})}")
     else:
         ok("hook events subset")
-    if "PreToolUse" not in events or events["PreToolUse"][0].get("matcher") != "^(?:Bash|(?:mcp__.+__)?memory_(?:remember|update))$":
-        fail("PreToolUse must guard Bash and the known MCP memory writer")
+    guards = events.get("PreToolUse") or []
+    matcher = guards[0].get("matcher", "") if guards else ""
+    for tool in ("Bash", "Shell", "PowerShell") + tuple(
+            prefix + "memory_" + verb for prefix in ("", "mcp__respire__")
+            for verb in ("remember", "update", "attach", "extract", "forget", "restore")):
+        if not re.fullmatch(matcher, tool):
+            fail(f"PreToolUse must guard {tool}")
+    if re.fullmatch(matcher, "memory_recall"):
+        fail("PreToolUse must leave unrelated read tools alone")
     for ev, groups in events.items():
         if not isinstance(groups, list) or not groups:
             fail(f"hooks.{ev} must be a non-empty array")
@@ -137,11 +146,12 @@ if hooks_cfg:
     ok("hooks.json shape")
 
 # 主脚本可编译 + exit 0 + ZCode 输出契约（上下文、Stop block、PreToolUse deny）。
-try:
-    py_compile.compile(os.path.join(ROOT, "hooks/respire.py"), doraise=True)
-    ok("respire.py compiles")
-except Exception as e:
-    fail(f"respire.py compile: {e}")
+for script in ("hooks/respire.py", "hooks/respire_runtime.py"):
+    try:
+        compile(read_text(script), script, "exec")
+        ok(f"{script} compiles")
+    except Exception as e:
+        fail(f"{script} compile: {e}")
 src = read_text("hooks/respire.py")
 if src:
     if "sys.exit(0)" not in src:
@@ -164,6 +174,43 @@ if src:
         fail("respire.py must emit the PreToolUse permissionDecision deny contract")
     else:
         ok("PreToolUse deny contract")
+
+# Check transport and guard behavior without discovering any real Runtime.
+if src:
+    import importlib.util
+    sys.path.insert(0, os.path.join(ROOT, "hooks"))
+    try:
+        spec = importlib.util.spec_from_file_location("respire_validation", os.path.join(ROOT, "hooks/respire.py"))
+        hook = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hook)
+        for verb in ("remember", "update", "attach", "extract", "forget", "restore"):
+            result = hook.on_pre_tool_use({"tool_name": "mcp__respire__memory_" + verb}, {"log": False}, None)
+            if result.get("hookSpecificOutput", {}).get("permissionDecision") != "deny":
+                fail(f"unguarded MCP memory_{verb}")
+        for command in ('curl "-X" "POST" http://localhost/v1/memories',
+                        'curl -sSXPOST http://localhost/v1/memories',
+                        'curl -sSX POST http://localhost/v1/memories',
+                        'curl -d{} http://localhost/v1/memories',
+                        'irm -Method Delete http://localhost/v1/memories/id'):
+            result = hook.on_pre_tool_use({"tool_name":"Shell", "tool_input":{"command":"echo safe", "cmd":command}}, {"log": False}, None)
+            if result.get("hookSpecificOutput", {}).get("permissionDecision") != "deny":
+                fail("unguarded Shell direct write")
+        if hook._shell_memory_write('curl -XPOST --json={} http://localhost/v1/memories/recall'):
+            fail("read-only recall POST must pass the guard")
+        ok("six write tools and Shell direct-write guards")
+    except Exception as error:
+        fail(f"hook guard validation: {type(error).__name__}")
+    finally:
+        sys.path.pop(0)
+    if re.search(r"import subprocess|/api/rpc|cli\.exec|run_rsrs|find_rsrs", src):
+        fail("legacy transport in Python hook")
+ps_src = read_text("scripts/respire.ps1")
+for required in ("Invoke-RestMethod", "/v1/health", "runtime/endpoint.json", "runtime/token", "15169",
+                 "session.has_token", "session.user", "local_total", "remember|update|attach|extract|forget|restore"):
+    if required not in ps_src:
+        fail(f"PowerShell Runtime contract missing: {required}")
+if re.search(r"Invoke-Rsrs|Find-Rsrs|ProcessStartInfo|/api/rpc|cli\.exec", ps_src):
+    fail("legacy transport in PowerShell hook")
 
 # marketplace 清单（本地测试市场：仓根即市场根）
 mp = parse_json(".claude-plugin/marketplace.json")
