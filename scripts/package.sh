@@ -17,8 +17,9 @@ OUT="dist/respire-${VER}-${STAMP}.zip"
 mkdir -p dist
 rm -f "$OUT"
 
+test -s hooks/respire_runtime.py
 zip -r "$OUT" \
-  .zcode-plugin .claude-plugin .gitignore CHANGELOG.md LICENSE README.md \
+  .zcode-plugin .claude-plugin .gitignore CHANGELOG.md LICENSE README.md README.zh-CN.md \
   assets hooks scripts skills tests .github \
   -x 'hooks/__pycache__/*' 'hooks/__pycache__/' \
   -x 'hooks/hook.log' 'hooks/.nudge_counter' \

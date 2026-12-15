@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Migrate Python hooks to the vendored RuntimeClient and Windows hooks to native PowerShell HTTP/Bearer requests against `/v1/*`, with verified endpoint discovery and extended health guidance. No engine CLI subprocess or legacy RPC fallback remains.
+- Guard all six MCP memory writes and recognized Shell HTTP mutations, including dequoted curl flags and both command/cmd fields. Direct-write denials remain pending and never suppress Stop.
+- Keep explicit storage prefixes read-only, replace CLI instructions with Runtime API review/receipt guidance, and include the vendor in both package verification paths.
+- Replace CLI spies with isolated HTTP fixtures for Python and PowerShell; preserve session/latch regression checks. Stop retains one reminder per request, without querying Runtime or treating an attempted direct write as a successful save.
+
 ## 0.1.17 — 2026-11-03
 
 - Extend the wrap-up suppression marking to `merge`: any allowed command carrying a memory-write verb (`remember` / `update` / `merge`) marks the request generation, so update- and merge-heavy turns no longer trigger the Stop continuation. The guard's deny scope is unchanged — `merge` is not pulled into the interception surface; marking only.
