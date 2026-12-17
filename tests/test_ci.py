@@ -864,6 +864,22 @@ class VersionConsistency(unittest.TestCase):
                     path.write_text(json.dumps(doc),encoding='utf-8')
                 with self.assertRaises(ValueError):assert_versions(fixture)
 
+    def test_empty_delete_verifies_scope_without_body(self):
+        import respire_runtime
+        sent = []
+        client = respire_runtime.RuntimeClient(url='http://127.0.0.1:15169', token='t')
+        h = {'status': 'ready', 'store_ready': True, 'workspace_mode': 'normal', 'account_id': 'a1', 'instance_id': 'i1', 'generation': 1, 'capabilities': []}
+        client.health_info = h
+        client.health = lambda: h
+        client._send = lambda url, path, method='GET', body=None, timeout=1000, owner_token=None, proof=None: (h if path == '/v1/health' else sent.append((method, path, body)) or None)
+        client.request('DELETE', '/v1/memories/00000000-0000-0000-0000-000000000001')
+        self.assertEqual(sent, [('DELETE', '/v1/memories/00000000-0000-0000-0000-000000000001', None)])
+        bad_h = dict(h, generation=2)
+        client.health = lambda: bad_h
+        with self.assertRaises(respire_runtime.RuntimeError):
+            client.request('DELETE', '/v1/memories/00000000-0000-0000-0000-000000000001')
+        self.assertEqual(len(sent), 1)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

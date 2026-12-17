@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.18 — 2026-12-17
+
+- Fix empty-body `DELETE /v1/memories/{id}` scope verification in `hooks/respire_runtime.py` so deletions do not inject a JSON body.
 
 - Migrate Python hooks to the vendored RuntimeClient and Windows hooks to native PowerShell HTTP/Bearer requests against `/v1/*`, with verified endpoint discovery and extended health guidance. No engine CLI subprocess or legacy RPC fallback remains.
 - Guard all six MCP memory writes and recognized Shell HTTP mutations, including dequoted curl flags and both command/cmd fields. Direct-write denials remain pending and never suppress Stop.
