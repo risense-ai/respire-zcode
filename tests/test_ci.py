@@ -880,6 +880,39 @@ class VersionConsistency(unittest.TestCase):
             client.request('DELETE', '/v1/memories/00000000-0000-0000-0000-000000000001')
         self.assertEqual(len(sent), 1)
 
+    def test_422_and_503_problem_details_and_m18_rules(self):
+        import http.server, threading
+        import respire_runtime
+        from respire import RULES
+        ps1 = (ROOT / 'scripts' / 'respire.ps1').read_text(encoding='utf-8')
+        for phrase in ('candidate_review_required', 'exact_revision', 'index_pending', '【Cause】', '【Action】', '【Result】', 'query-log/mark'):
+            self.assertIn(phrase, RULES)
+            self.assertIn(phrase, ps1)
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get('Content-Length', 0)))
+                self.send_response(422)
+                self.send_header('Content-Type', 'application/problem+json')
+                self.end_headers()
+                self.wfile.write(b'{"code":"candidate_review_required","detail":"review candidates"}')
+            def log_message(self, *args):
+                pass
+
+        srv = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            c = respire_runtime.RuntimeClient(url=f'http://127.0.0.1:{srv.server_address[1]}', token='t')
+            with self.assertRaises(respire_runtime.RuntimeError) as ctx:
+                c._send(c.target, '/v1/memories', 'POST', {'content': 'x'})
+            self.assertEqual(ctx.exception.code, 'candidate_review_required')
+            self.assertEqual(ctx.exception.status, 422)
+            self.assertEqual(ctx.exception.problem['code'], 'candidate_review_required')
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
