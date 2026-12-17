@@ -1,6 +1,6 @@
 {
   "name": "respire",
-  "version": "0.1.17",
+  "version": "0.1.18",
   "description": "respire memory for ZCode: every-round title-tier recall, pending prefix handoff and Bash write guard, model-optional degradation. Works fully offline; only encrypted records reach the cloud; enterprises can self-host the sync server. Connects directly to local Respire Runtime HTTP (/v1/* and /mcp).",
   "description_i18n": {
     "en": "respire memory for ZCode: every-round title-tier recall, pending prefix handoff and Bash write guard, model-optional degradation. Works fully offline; only encrypted records reach the cloud; enterprises can self-host the sync server. Connects directly to local Respire Runtime HTTP (/v1/* and /mcp).",

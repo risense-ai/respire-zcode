@@ -6,7 +6,7 @@ param([Parameter(Mandatory = $true, Position = 0)][string]$Event)
 
 $ErrorActionPreference = 'Stop'
 
-$VERSION = '0.1.17'
+$VERSION = '0.1.18'
 
 # HTTP deadlines fit inside the host's 20-second hook window.
 $T_RECALL = 14; $T_PROBE = 3
