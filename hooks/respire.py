@@ -21,7 +21,7 @@ from respire_runtime import RuntimeClient, contains_secret
 import sys
 import time
 
-VERSION = "0.1.18"
+VERSION = "0.1.19"
 
 # HTTP deadlines fit inside the host's 20-second hook window.
 RECALL_T = 14
