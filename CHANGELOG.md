@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.19 — 2026-12-18
+
+- Upgrade to M18 memory governance, 422/503 ProblemDetails handling, and English SSOT (#15).
+
 ## 0.1.18 — 2026-12-17
 
 - Fix empty-body `DELETE /v1/memories/{id}` scope verification in `hooks/respire_runtime.py` so deletions do not inject a JSON body.
